@@ -30,7 +30,7 @@ for m in re.finditer(r'^\s*\{"(\w+)",\s*(0x[0-9A-Fa-f]+|0),\s*(\d+),\s*0,\s*0,\s
 
 # not polled on this car (alternatives / unsupported): see the conditions in pollLoop()
 NOT_ON_S5 = {"010F": "0177 is there", "015C": "not on the S5", "010B": "0170 is there", "010D": "speed comes with RPM"}
-ONCE_IN_A_WHILE = {"222BC1", "0621", "22121C"}       # clock, catalyst tests, odometer: no window to check
+ONCE_IN_A_WHILE = {"222BC1", "0621", "22121C", "06A2"}   # clock, catalyst tests, odometer, misfires: no window to check
 
 # which readings each request feeds (fields as in enum Field)
 FEEDS = {
@@ -44,11 +44,12 @@ FEEDS = {
 }
 
 # as pullPaused() / stoppedOnly() in obd_ble.h
-def paused(it): return it["kind"] in (1, 3, 4, 5, 6, 7) or (it["kind"] == 0 and it["pid"] in (0x05, 0x33, 0x15, 0x11))
+def paused(it): return it["kind"] in (1, 3, 4, 5, 6, 7, 9) or (it["kind"] == 0 and it["pid"] in (0x05, 0x33, 0x15, 0x11))
 def stopped_only(it): return it["kind"] == 8 or (it["kind"] == 2 and it["did0"] == 0x16CE)
 def cost(it):
     switches = {3: 2, 5: 4, 8: 4, 6: 7}.get(it["kind"], 0)
-    return REQ * (2 if it["cmd"] == "221306" else 1) + AT * switches
+    n = 2 if it["cmd"] == "221306" else 1
+    return REQ * n + AT * switches
 
 # ---- the windows
 ages = {k: int(v) for k, v in re.findall(r"(AGE_\w+) = (\d+)", src)}

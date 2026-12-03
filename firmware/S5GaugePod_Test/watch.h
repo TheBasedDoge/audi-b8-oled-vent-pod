@@ -64,6 +64,7 @@ struct Alarm {
   char  text[32] = "";                              // one line (banner, web page, serial log)
   // the same, split up for the big pop-up: title, number, unit, a note under it
   char  title[20] = "", value[12] = "", unit[8] = "", note[24] = "";
+  bool  quiet = false;                               // banner only: no pop-up, no jump to its page
 };
 static const float UNDERBOOST = -1.5f;               // psi against the usual boost: flagged
 
@@ -94,6 +95,13 @@ struct Watch {
   // at 3000 rpm part throttle, then carried into the pull). Only knock that gets worse under
   // load counts: kRef follows the reading off load, and follows it up (easing off) on load.
   float kRef = 0; bool kRefSet = false, knockNew = false;
+  // Knock past amber, by stretch under load (a stretch ends after 2 s off load): which cylinders
+  // knocked in this one and the two before. Amber knock on a cylinder that didn't in those two is
+  // only a banner (light knock on one cylinder now and then is common on a tuned car, and the big
+  // pop-up mid-pull is distracting); red, or the same cylinder again, pops up as before.
+  uint8_t kEpMask = 0, kHist[2] = {0, 0};
+  bool  kEpOn = false;
+  float kEpStart = 0, kEpOff = -1;
   // a shift (RPM falling fast): fuel pressure and AFR samples from it are left out of the pull
   float lastRpm = 0, shiftUntil = -1;
   float shiftFrom = -1;                             // this shift's window: shiftFrom .. shiftUntil
@@ -188,11 +196,20 @@ struct Watch {
     if (!has(in.pedal) || in.pedal < 40) pedalHiSince = -1; else if (pedalHiSince < 0) pedalHiSince = t;
     bool steadyFoot = !has(in.pedal) || (in.pedal >= 60 && pedalHiSince >= 0 && t - pedalHiSince >= 1.0f);
     bool loaded = ((has(in.psi) && in.psi > KNOCK_LOAD_PSI) || (has(in.pedal) && in.pedal >= 80)) && !lifting && steadyFoot;
+    if (loaded) { if (!kEpOn) { kEpOn = true; kEpStart = t; kEpMask = 0; } kEpOff = -1; }
+    else if (kEpOn) {
+      if (kEpOff < 0) kEpOff = t;
+      if (t - kEpOff >= 2.0f) {                        // the stretch is over: keep what knocked in it
+        kEpOn = false;
+        if (kEpOff - kEpStart >= 1.0f) { kHist[1] = kHist[0]; kHist[0] = kEpMask; }
+      }
+    }
     knockNew = false;
     if (has(in.knock)) {
       if (!loaded || !kRefSet) { kRef = in.knock; kRefSet = true; }
       else if (in.knock > kRef) kRef = in.knock;
       knockNew = loaded && in.knock < kRef - 0.2f;
+      if (knockNew && in.knock <= KNOCK_AMBER && in.knockCyl >= 1 && in.knockCyl <= 8) kEpMask |= (uint8_t)(1u << (in.knockCyl - 1));
     }
     if (has(in.rpm)) {
       if (in.rpm < lastRpm - 150) { if (t > shiftUntil) shiftFrom = t - 0.3f; shiftUntil = t + 0.5f; }
@@ -230,7 +247,13 @@ struct Watch {
       if (in.knockCyl) snprintf(b, sizeof(b), "KNOCK %.1f\xc2\xb0 CYL %d", has(in.knock) ? in.knock : 0.0f, in.knockCyl);
       else snprintf(b, sizeof(b), "KNOCK %.1f\xc2\xb0", has(in.knock) ? in.knock : 0.0f);
       { char n[24]; snprintf(n, sizeof(n), in.knockCyl ? "CYLINDER %d" : "", in.knockCyl); pop("KNOCK", has(in.knock) ? in.knock : 0.0f, 1, "\xc2\xb0", n); }
-      judge(A_KNOCK, t, bad, knockNew || (loaded && has(in.knock) && in.knock <= -1.0f), in.knock <= KNOCK_RED ? 2 : 1, 0, 3, pFuel, b); }
+      judge(A_KNOCK, t, bad, knockNew || (loaded && has(in.knock) && in.knock <= -1.0f), in.knock <= KNOCK_RED ? 2 : 1, 0, 3, pFuel, b);
+      Alarm &k = a[A_KNOCK];
+      if (!k.on) k.quiet = false;
+      else if (bad) {                                  // decided when it fires or gets worse
+        bool again = in.knockCyl >= 1 && in.knockCyl <= 8 && ((kHist[0] | kHist[1]) & (1u << (in.knockCyl - 1)));
+        k.quiet = k.sev < 2 && !again;
+      } }
     { float a1 = has(in.afr1) && in.afr1 < AFR_SANE ? in.afr1 : 0, a2 = has(in.afr2) && in.afr2 < AFR_SANE ? in.afr2 : 0;
       float lean = fmaxf(a1, a2);
       int bank = a2 > a1 ? 2 : 1;

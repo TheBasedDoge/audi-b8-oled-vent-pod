@@ -57,6 +57,7 @@ Every UDS module also gives `22F197` (system name), `22F187` (part number) and `
 
 | Request | What | Seen | Status |
 |---|---|---|---|
+| `06A0`, `06A2`–`06A7` | Misfire monitor, cylinders 1–6 (`06A0` = which monitors A1–C0 exist): test `0C` = misfires this drive, `0B` = the ECU's average over the last 10 drives (counts) | not seen yet | ⬜ asked from 1.1 (one cylinder every 10 s at cruise if `06A0` lists A2–A7; the adapter log says which). Standard SAE J1979 monitor IDs, but **probably not offered here**: the self-test scan's monitor list (above) stopped at 3C / 3D, before the A0 range. To confirm |
 | `0621` / `0622` | Catalyst, bank 1 / bank 2: test 84, unit 05 | 0x0100 of 0x0000–0xE600 on both banks (0.4 % of the limit) | ✅ read every 5 minutes; a new result is saved for the Health tab's catalyst trend. Both banks identical on the first read: probably not run since the codes were cleared (check `0101`) |
 
 ### Mode 22, confirmed

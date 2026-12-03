@@ -79,6 +79,12 @@ static volatile uint32_t selfAt = 0;
 static volatile bool selfReq = false, selfBusy = false;
 static uint8_t monSince[4], monDrive[4];
 static volatile bool monKnown = false;
+// Misfire counts per cylinder (Mode 06 monitor IDs A2..A7 = cylinders 1..6): test 0C = this drive,
+// 0B = the ECU's average over the last 10 drives (EWMA). Read once a minute at cruise if the ECU
+// lists them (06A0); -1 = not read.
+static volatile int16_t misCur[6] = {-1, -1, -1, -1, -1, -1}, misAvg[6] = {-1, -1, -1, -1, -1, -1};
+static volatile uint32_t misAt = 0;
+static volatile int8_t misOk = -1;               // -1 = not checked yet, 0 = the ECU doesn't have them, 1 = yes
 static obdp::TestRec catRes[2];                  // latest catalyst results, bank 1 / bank 2
 static volatile bool catHave[2] = {false, false};
 static volatile uint16_t catN = 0;               // bumped on every catalyst reading
@@ -105,7 +111,7 @@ static inline bool fresh(int f, uint32_t maxAgeMs = 3000) { return valAt[f] && m
 // the windows against the poll list (run it after changing either).
 static const uint32_t AGE_PEDAL = 3000,    // pedal / bypass: 1.1 s cruising, 1.1 s on boost
                       AGE_AFR = 3000,      // AFR and its target: 1.1 s / 0.55 s
-                      AGE_TARGET = 5000,   // the ECU's boost target: 2.2 s / 0.55 s
+                      AGE_TARGET = 6000,   // the ECU's boost target: 2.7 s / 0.8 s (the arrow only shows on boost)
                       AGE_FUEL = 5500,     // fuel pressures: 2.2 s / 1.3 s
                       AGE_TIMING = 8000,   // timing: 1.7 s / 2.6 s (worst gaps 2.0 / 3.2)
                       AGE_MAP = 8000,      // manifold pressure: 1.7 s / 3.3 s
@@ -503,7 +509,7 @@ static const uint32_t PULL_PAUSE_MAX = 20000;
 // launch detection needs them (otherwise they went stale after 4 / 10 s of a hold).
 static bool pullPaused(const Slow &s) {
   switch (s.kind) {
-    case 1: case 3: case 4: case 5: case 6: case 7: return true;    // battery, gearbox, odometer, diff, clock, cat tests
+    case 1: case 3: case 4: case 5: case 6: case 7: case 9: return true;   // battery, gearbox, odometer, diff, clock, cat tests, misfires
     case 0: return s.pid == 0x05 || s.pid == 0x33 || s.pid == 0x15 || s.pid == 0x11;   // coolant, barometer, rear O2, throttle plate
   }
   return false;
@@ -577,6 +583,8 @@ static Slow slowList[] = {
   {"0621", 0, 300000, 0, 0, 7, 0},
   // odometer, engine (4 bytes, km): once a minute
   {"22121C", 0, 60000, 0, 0, 4, 0, 1, {0x121C}, {4}},
+  // misfire counts per cylinder (Mode 06): one cylinder every 10 s, so each once a minute; not during a pull
+  {"06A2", 0, 10000, 0, 0, 9, 0},
 };
 
 static void knockStore(int cyl, uint16_t raw) {   // cyl 0-5; raw = the one byte A (0x80 = 0 deg)
@@ -849,6 +857,39 @@ static bool readCats() {
   if (any) catN = catN + 1;
   return any;
 }
+// Misfire counts: one cylinder per call (each is a long answer: six in a row held up the AFR, pedal
+// and boost target), so all six take a minute at 10 s apart. The first time, ask whether the ECU has
+// them at all.
+static uint8_t misNext = 0;
+static bool readMisfires() {
+  char r[200];
+  if (misOk < 0) {
+    uint32_t m = 0;
+    bool answered = request("06A0", r, sizeof(r), 1000);
+    if (answered && obdp::classify(r) == obdp::NODATA) {   // the ECU has no monitors in that range: no misfire counts
+      misOk = 0; logf(true, "misfire counts per cylinder (06A0): not offered by this ECU (NO DATA)"); return true;
+    }
+    if (!answered || !obdp::parseMode06Mask(r, 0xA0, m)) return false;
+    misOk = ((m >> 25) & 0x3F) == 0x3F ? 1 : 0;      // bits 30..25 = A2..A7 (bit 31 = A1)
+    logf(true, misOk ? "misfire counts per cylinder (06A2-06A7): supported" : "misfire counts per cylinder (06A2-06A7): not offered by this ECU");
+    if (!misOk) return true;                    // asked and answered: nothing more to do, ever
+  }
+  if (!misOk) return true;
+  int got = 0, c = misNext;
+  misNext = (uint8_t)((misNext + 1) % 6);
+  char cmd[8]; snprintf(cmd, sizeof(cmd), "06%02X", 0xA2 + c);
+  obdp::TestRec t[4];
+  int n = request(cmd, r, sizeof(r), 1000) && obdp::classify(r) == obdp::OK ? obdp::parseMode06(r, t, 4) : 0;
+  for (int i = 0; i < n; i++) {
+    if (t[i].mid != 0xA2 + c) continue;
+    int v = t[i].val > 30000 ? 30000 : t[i].val;
+    if (t[i].tid == 0x0C) { misCur[c] = (int16_t)v; got++; }
+    else if (t[i].tid == 0x0B) misAvg[c] = (int16_t)v;
+  }
+  if (got) misAt = millis();
+  return got > 0;
+}
+
 static void runSelfTests() {
   selfBusy = true;
   char r[400];
@@ -1136,6 +1177,12 @@ static void pollLoop() {
       if (best->kind == 7) {                          // the catalyst self-tests
         bool k = readCats();
         if (!k && firstDrop()) logf(true, "catalyst self-test results (0621 / 0622) not answered: trying again every minute");
+        best->misses = k ? 0 : best->misses + 1;
+        replies += k;
+      } else if (best->kind == 9) {                   // misfire counts per cylinder
+        bool k = readMisfires();
+        if (misOk == 0) best->periodMs = 0xFFFFFFFFu / 2;   // the ECU doesn't have them: never again this connection
+        if (!k && firstDrop()) logf(true, "misfire counts (06A2-06A7) not answered: trying again every minute");
         best->misses = k ? 0 : best->misses + 1;
         replies += k;
       } else if (best->kind == 6) {                   // the car's clock (steering module)

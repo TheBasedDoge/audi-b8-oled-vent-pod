@@ -466,6 +466,12 @@ static void arc(float r0, float r1, float a0, float a1, Col c, float alpha = 1, 
     float thr = half - (0.5f / (rMin * D2R)) - 0.05f;              // degrees
     if (thr > 0 && thr < 179) cosThr = cos_(thr * D2R);
   }
+  // Interior fast path for full rings and discs: a pixel at least 0.51 px inside both edges has
+  // coverage exactly 1 (the 0.01 margin keeps it so after rounding), so its square root and
+  // coverage sum are skipped. Same pixels, same values.
+  const float inO = r1 - 0.51f, inI = r0 > 0 ? r0 + 0.51f : 0.0f;
+  const float inO2 = (full && inO > 0) ? inO * inO : -1.0f, inI2 = inI * inI;
+  const int aFull = a256(alpha);
   int ya = ifloor(maxf(by0, cy - ro)), yb = ifloor(minf(by1, cy + ro));
   if (ya < 0) ya = 0;
   if (yb > H - 1) yb = H - 1;
@@ -483,7 +489,9 @@ static void arc(float r0, float r1, float a0, float a1, Col c, float alpha = 1, 
       if (xa < 0) xa = 0;
       if (xb > W - 1) xb = W - 1;
       for (int x = xa; x <= xb; x++) {
-        float dx = x + 0.5f - cx, r = sqrt_(dx * dx + dy * dy);
+        float dx = x + 0.5f - cx, d2 = dx * dx + dy * dy;
+        if (d2 <= inO2 && d2 >= inI2) { blendI(x, y, c5, aFull); continue; }
+        float r = sqrt_(d2);
         float cov = clampf(minf(r0 > 0 ? r - r0 : 1e9f, r1 - r) + 0.5f, 0, 1);
         if (cov <= 0) continue;
         if (!full && !(dx * cm + dy * sm >= r * cosThr)) {

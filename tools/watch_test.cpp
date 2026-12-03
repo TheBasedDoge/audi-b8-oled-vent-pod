@@ -174,8 +174,10 @@ int main() {
     in.knock = -4.1f; in.knockCyl = 3; in.t = T; w.step(in); T += 0.05f; }
   printf("     banner \"%s\"\n", w.a[A_KNOCK].text);
   expect(w.a[A_KNOCK].on && w.a[A_KNOCK].sev == 1 && w.a[A_KNOCK].page == w.pFuel, "new knock on boost: -4.1 cyl 3, amber");
+  expect(w.a[A_KNOCK].quiet, "  first time on cylinder 3: banner only (no pop-up)");
   { In in = base(); in.pedal = 100; in.psi = 13; in.rpm = 4600; in.gear = 3; in.knock = -5.2f; in.knockCyl = 3; in.t = T; w.step(in); T += 0.05f; }
   expect(w.a[A_KNOCK].on && w.a[A_KNOCK].sev == 2, "  worse, -5.2: red");
+  expect(!w.a[A_KNOCK].quiet, "  red: pops up");
   idle(5);
   // logs 36-48: a part-throttle tip-in in 2nd, the pedal going 20 -> 54 %, boost briefly past 8 psi: cylinder 6 -5.2
   { In in = base(); in.pedal = 20; in.psi = -5; in.rpm = 3800; in.gear = 2; in.knock = 0;
@@ -190,6 +192,24 @@ int main() {
     const float drop[6] = {14.7f, 13.2f, 4.6f, 0.2f, -6.1f, -9.5f};
     for (int i = 0; i < 6; i++) { in.t = T; in.pedal = 80; in.psi = drop[i]; in.knock = i >= 2 ? -3.37f : 0; in.knockCyl = 6; w.step(in); T += 0.05f; } }
   expect(!w.a[A_KNOCK].on, "knock as boost falls away at a lift (pedal reading still 80 %): no warning");
+  idle(5);
+  printf("10b. light knock pops up only when the same cylinder repeats it\n");
+  idle(5);
+  auto stretch = [](int cyl, float k) {               // 3 s under load, knock near the end, then 5 s off load
+    In in = base(); in.pedal = 100; in.psi = 13; in.rpm = 4500; in.gear = 3; in.knock = 0;
+    for (int i = 0; i < 50; i++) { in.t = T; w.step(in); T += 0.05f; }
+    if (cyl) { for (int i = 0; i < 10; i++) { in.knock = k; in.knockCyl = cyl; in.t = T; w.step(in); T += 0.05f; } }
+    bool on = w.a[A_KNOCK].on, quiet = w.a[A_KNOCK].quiet;
+    idle(5);
+    return on ? (quiet ? 1 : 2) : 0;                  // 0 none, 1 banner, 2 pop-up
+  };
+  expect(stretch(2, -3.4f) == 1, "cyl 2 -3.4, first stretch: banner only");
+  expect(stretch(2, -3.4f) == 2, "cyl 2 -3.4 again in the next stretch: pops up");
+  expect(stretch(5, -3.4f) == 1, "cyl 5 -3.4 (new cylinder): banner only");
+  expect(stretch(2, -3.6f) == 2, "cyl 2 again (one stretch between): pops up");
+  stretch(0, 0); stretch(0, 0);
+  expect(stretch(2, -3.4f) == 1, "cyl 2 after two clean stretches: banner only again");
+  expect(stretch(4, -4.8f) == 2, "cyl 4 -4.8 (red): pops up the first time");
   idle(5);
   printf("11. a pull's knock is only what started in it\n");
   { In in = base(); in.knock = -5.6f; in.knockCyl = 6; for (int i = 0; i < 20; i++) { in.t = T; w.step(in); T += 0.05f; } }

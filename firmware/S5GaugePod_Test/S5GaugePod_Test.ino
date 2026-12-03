@@ -51,6 +51,8 @@
 #include "watch.h"            // pulls, usual boost, belt slip, warnings
 #include "perf.h"             // 0-60, 60-130, 1/4 mile
 #include "health.h"           // one record per pull, for the Health tab
+#include "service.h"          // maintenance minder (Service tab)
+#include <stddef.h>
 #include <sys/time.h>
 
 // ---------------------------------------------------------------------
@@ -146,6 +148,24 @@ uint8_t           clockSrc = 0;                  // 0 not set, 1 RTC, 2 phone, 3
 // The car's clock is local time; the pod keeps UTC. The difference is learned whenever the clock
 // is right from the RTC or the phone (rounded to 15 min) and saved, so later the car alone can set it.
 int32_t           tzOff = INT32_MIN;             // car local - UTC, s (INT32_MIN = not learned yet)
+// Maintenance minder: the web page edits it (other core) under svcMux; the loop saves it when calm
+svc::Book         gSvc;
+portMUX_TYPE      svcMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool     svcItemsDirty = false, svcHistDirty = false, svcSaveFail = false;
+uint32_t          gOdoMiSaved = 0;               // last odometer reading kept in flash (miles): the minder before OBD
+// odometer now in miles: the car's (read once a minute) or, until it answers, the last one kept
+static uint32_t odoMiNow() {
+  uint32_t at = obd::odoAt;
+  if (at && millis() - at < 600000) return svc::kmToMi(obd::odoKm);
+  return gOdoMiSaved;
+}
+// today as days since 1970 in the car's time zone (0 = clock not set)
+static uint32_t todayDays() {
+  if (!clockOk) return 0;
+  long t = (long)time(nullptr) + (tzOff != INT32_MIN ? tzOff : 0);
+  return t > 0 ? (uint32_t)(t / 86400) : 0;
+}
+static void svcSnapshot(svc::Book &out) { portENTER_CRITICAL(&svcMux); memcpy(&out, &gSvc, sizeof(out)); portEXIT_CRITICAL(&svcMux); }
 // health trends: pulls wait here until things are calm, then go to /ffat/health.bin
 static const char *HEALTH_PATH = "/ffat/health.bin", *HEALTH_TMP = "/ffat/health.tmp";
 health::Rec       healthPend[8];
@@ -1038,8 +1058,8 @@ static void watchStep(uint32_t now) {
   if (top != alertOn) {
     if (top >= 0) {
       const watch::Alarm &a = gWatch.a[top];
-      Serial.printf("[warn] %s (%s)\n", a.text, a.sev >= 2 ? "red" : "amber");
-      if (S.autoAlert && page != a.page) {
+      Serial.printf("[warn] %s (%s%s)\n", a.text, a.sev >= 2 ? "red" : "amber", a.quiet ? ", banner only" : "");
+      if (S.autoAlert && page != a.page && !a.quiet) {
         if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : page);
         pullUntil = 0; pullFrom = -1; launchFrom = -1;
         setPage(a.page, false);
@@ -1050,12 +1070,23 @@ static void watchStep(uint32_t now) {
       alertFrom = -1;
     }
     alertOn = top;
-    if (top >= 0) alertPopAt = now;                // a new warning pops up big first
+    if (top >= 0) alertPopAt = gWatch.a[top].quiet ? now - ALERT_POP_MS : now;   // a new warning pops up big first (unless quiet)
   }
-  // the same warning getting worse (amber -> red) pops up again
-  { static int popSev = 0;
-    if (alertOn >= 0 && gWatch.a[alertOn].sev > popSev) alertPopAt = now;
-    popSev = alertOn >= 0 ? gWatch.a[alertOn].sev : 0; }
+  // the same warning getting worse (amber -> red), or a quiet one turning loud, pops up (and jumps) then
+  { static int popSev = 0; static bool popQuiet = false;
+    if (alertOn >= 0) {
+      const watch::Alarm &a = gWatch.a[alertOn];
+      if (a.sev > popSev || (popQuiet && !a.quiet)) {
+        alertPopAt = now;
+        if (S.autoAlert && page != a.page) {
+          if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : page);
+          pullUntil = 0; pullFrom = -1; launchFrom = -1;
+          setPage(a.page, false);
+        }
+      }
+    }
+    popSev = alertOn >= 0 ? gWatch.a[alertOn].sev : 0;
+    popQuiet = alertOn >= 0 && gWatch.a[alertOn].quiet; }
 }
 
 // Assemble one frame: copy the page's static layer, then draw the moving parts
@@ -1135,7 +1166,10 @@ static void renderFrame(uint32_t now) {
     d.alertText = a.text; d.alertRed = a.sev >= 2;
     d.alertTitle = a.title; d.alertValue = a.value; d.alertUnit = a.unit; d.alertNote = a.note;
     uint32_t el = now - alertPopAt;
-    if (el < ALERT_POP_MS) { d.alertBig = min(1.0f, (ALERT_POP_MS - el) / 400.0f); d.alertPulse = (el % 900) / 900.0f; }
+    // The big pop-up holds still (no pulsing ring, no fade): it covers the whole screen, so any
+    // change to it means sending nearly every row again (about 0.4 s a frame on the pod, measured
+    // in drive logs as the screen and the log dropping to 2.5 updates a second for 6 s).
+    if (el < ALERT_POP_MS) { d.alertBig = 1.0f; d.alertPulse = 0.0f; }
   }
   if (!demo) d.coldOilF = gColdOilF;
   if (!demo) {                                      // performance timers
@@ -1251,18 +1285,29 @@ static void renderFrame(uint32_t now) {
                 d.clutchF, d.gbxF, d.diffF};
   // The Last Pull page shows none of the live values (only the pull, which pullsDone covers), and its
   // halo touches every row: redrawing it for every boost or RPM change would cost a full frame each time.
-  const bool live = page != gr::P_PULL;
+  // Under the big warning pop-up the page is dimmed to a shadow: its values don't redraw the frame
+  // (each redraw of the pop-up is a full-screen frame). The pop-up itself and the page change do.
+  const bool popUp = d.alertBig > 0.01f;
+  const bool live = page != gr::P_PULL && !popUp;
   if (live) mix(fv, sizeof(fv));
   if (live && d.gearPeak) mix(d.gearPeak, 7 * sizeof(float));
   if (live && d.gTrailN) mix(d.gTrail + 2 * (d.gTrailN - 1), 2 * sizeof(float));
   if (d.alertText && *d.alertText) mix(d.alertText, strlen(d.alertText));
-  int iv[] = {page, t, shiftIdx, d.obd, d.statusWarn, d.sysAlert, d.gear, d.trans, d.driveMode, d.gCal, d.runState, d.gTrailN,
-              d.onBoost, d.alertRed, d.knockCyl, gWatch.pullsDone, d.runObd, d.epb, d.staged,
-              (page == gr::P_ENGINE && d.rpm >= gcfg.shiftRpm) ? (int)(now / 90) & 1 : 0};   // shift-light flash
-  mix(iv, sizeof(iv));
-  mix(sysOrder, sizeof(sysOrder));
-  mix(d.status, strlen(d.status));
-  if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
+  if (popUp) {                                       // the pop-up's own content
+    int pv[] = {page, t, shiftIdx, d.alertRed};
+    mix(pv, sizeof(pv));
+    if (d.alertTitle) mix(d.alertTitle, strlen(d.alertTitle));
+    if (d.alertValue) mix(d.alertValue, strlen(d.alertValue));
+    if (d.alertNote) mix(d.alertNote, strlen(d.alertNote));
+  } else {
+    int iv[] = {page, t, shiftIdx, d.obd, d.statusWarn, d.sysAlert, d.gear, d.trans, d.driveMode, d.gCal, d.runState, d.gTrailN,
+                d.onBoost, d.alertRed, d.knockCyl, gWatch.pullsDone, d.runObd, d.epb, d.staged,
+                (page == gr::P_ENGINE && d.rpm >= gcfg.shiftRpm) ? (int)(now / 90) & 1 : 0};   // shift-light flash
+    mix(iv, sizeof(iv));
+    mix(sysOrder, sizeof(sysOrder));
+    mix(d.status, strlen(d.status));
+    if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
+  }
   if (d.toastA > 0) mix(d.toast, strlen(d.toast));
   if (!needFull && sig == lastSig) { skipped++; return; }
   lastSig = sig;
@@ -1534,6 +1579,18 @@ void setup() {
     }
   }
   settingsLoad(prefs);
+  {                                                // maintenance minder: the jobs, then the history
+    const size_t itemsLen = offsetof(svc::Book, h);
+    bool ok = prefs.getBytesLength("svcI") == itemsLen && prefs.getBytes("svcI", &gSvc, itemsLen) == itemsLen;
+    gSvc.nh = 0;
+    if (ok) {
+      size_t hl = prefs.getBytesLength("svcH");
+      if (hl && hl % sizeof(svc::Hist) == 0 && hl / sizeof(svc::Hist) <= (size_t)svc::MAX_HIST && prefs.getBytes("svcH", gSvc.h, hl) == hl)
+        gSvc.nh = (uint8_t)(hl / sizeof(svc::Hist));
+    }
+    if (!ok || !svc::valid(gSvc)) { svc::defaults(gSvc); Serial.println(F("[svc] maintenance list: defaults")); }
+    gOdoMiSaved = prefs.getUInt("odoMi", 0);
+  }
   gZero = prefs.getFloat(ZERO_KEY, ZERO_DEFAULT);
   gZeroRefV = prefs.getFloat("zrefV", 0); gZeroRefKpa = prefs.getFloat("zrefK", 0);
   if (gZero < ZERO_WIDE_MIN || gZero > ZERO_MAX) { // e.g. a zero saved mid-crank by older firmware
@@ -1669,6 +1726,11 @@ void setup() {
   if (!hasADS)   strlcat(splashLine, "ADS1115 MISSING \xc2\xb7 OBD BOOST  ", sizeof(splashLine));
   if (!hasTouch) strlcat(splashLine, "TOUCH NOT ANSWERING  ", sizeof(splashLine));
   splashWarn = splashLine[0] != 0;
+  if (!splashLine[0]) {                            // nothing wrong with the hardware: the next service, if it's close
+    bool due = svc::bootLine(gSvc, odoMiNow(), todayDays(), splashLine, sizeof(splashLine));
+    splashWarn = due;                               // amber (and a longer splash) only when due
+    if (splashLine[0]) Serial.printf("[svc] %s\n", splashLine);
+  }
   splashAt = millis();
   splashFade(true, SPLASH_FADE_MS);
   bootMark("badge");
@@ -1935,6 +1997,42 @@ void loop() {
   }
   if (obd::addrLearned) { obd::addrLearned = false; prefs.putString("obdaddr2", obd::savedAddr); Serial.printf("[obd] remembered adapter %s (%s)\n", obd::devName, obd::devAddr); }
 
+  // ---- maintenance minder: keep the odometer, save changes from the web page, remind at key-on
+  {
+    uint32_t at = obd::odoAt;
+    uint32_t mi = (at && now - at < 600000) ? svc::kmToMi(obd::odoKm) : 0;
+    if (mi && (mi >= gOdoMiSaved + 10 || mi + 10 <= gOdoMiSaved) && flashCalm()) {   // every 10 miles
+      gOdoMiSaved = mi; prefs.putUInt("odoMi", mi);
+    }
+    if ((svcItemsDirty || svcHistDirty) && flashCalm()) {
+      static svc::Book c;                            // static: 3.6 KB
+      bool items = svcItemsDirty, hist = svcHistDirty;
+      svcItemsDirty = false; svcHistDirty = false;
+      svcSnapshot(c);
+      bool ok = true;
+      if (items) ok &= prefs.putBytes("svcI", &c, offsetof(svc::Book, h)) == offsetof(svc::Book, h);
+      if (hist) {
+        if (c.nh) ok &= prefs.putBytes("svcH", c.h, c.nh * sizeof(svc::Hist)) == c.nh * sizeof(svc::Hist);
+        else prefs.remove("svcH");
+      }
+      svcSaveFail = !ok;
+      if (!ok) Serial.println(F("[svc] couldn't save the maintenance list (settings memory full?)"));
+    }
+    // once per key-on, after the sweep and while standing still: what's due, as a toast
+    static bool told = false;
+    if (!told && readyAt && now > readyAt + 4000) {
+      bool stopped = !obd::fresh(obd::F_KMH, 3000) || obd::val[obd::F_KMH] < 1;
+      if (now > readyAt + 120000) told = true;       // two minutes in: not this drive
+      else if (stopped && flashCalm() && alertOn < 0) {
+        told = true;
+        static svc::Book c;
+        svcSnapshot(c);
+        char line[48];
+        if (svc::bootLine(c, odoMiNow(), todayDays(), line, sizeof(line))) { toast(line, 8000); Serial.printf("[svc] %s\n", line); }
+      }
+    }
+  }
+
   { static uint32_t lastWatch = 0; if (now - lastWatch >= 50) { lastWatch = now; watchStep(now); perfUi(now); catCheck(now); healthUi(now); } }
   STAGE(4);
   // ---- logging at S.logHz
@@ -1975,11 +2073,19 @@ void loop() {
     { char a[5][8]; const int fl[5] = {F_GBT1, F_GBT2, F_GBT3, F_DIFT1, F_DIFT2};
       for (int i = 0; i < 5; i++) { if (fresh(fl[i], ageFor(fl[i]))) snprintf(a[i], sizeof(a[i]), "%.0f", (float)val[fl[i]]); else a[i][0] = 0; }
       snprintf(tt, sizeof(tt), "%s,%s,%s,%s,%s", a[0], a[1], a[2], a[3], a[4]); }
-    snprintf(line, sizeof(line), "%lu,%.2f,%.2f,%.3f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+    char mf[48] = ",,,,,";                         // misfire counts this drive, cylinders 1-6 (the ECU's, read once a minute)
+    if (obd::misAt && now - obd::misAt < 180000) {
+      char a[6][7];
+      for (int c = 0; c < 6; c++) { int v = obd::misCur[c]; if (v >= 0) snprintf(a[c], sizeof(a[c]), "%d", v); else a[c][0] = 0; }
+      snprintf(mf, sizeof(mf), "%s,%s,%s,%s,%s,%s", a[0], a[1], a[2], a[3], a[4], a[5]);
+    }
+    char wn[32] = "";                              // the warning showing, if any (no commas: it's CSV)
+    if (alertOn >= 0) { strlcpy(wn, gWatch.a[alertOn].text, sizeof(wn)); for (char *c = wn; *c; c++) if (*c == ',') *c = ' '; }
+    snprintf(line, sizeof(line), "%lu,%.2f,%.2f,%.3f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
              (unsigned long)now, (float)gPsiFilt, (float)gPeakPsi, gVsensPin * SIG_DIV_RATIO,
              f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], page, gl, f[10], f[11], kc, gr_, f[12], f[13],
              f[14], f[15], f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23], f[24], f[25],
-             isDemo() ? "demo" : gBoostObd ? "obd" : "sender", tm, DMODE_NAME[driveMode()], tt, o2, bk, rt, gp);
+             isDemo() ? "demo" : gBoostObd ? "obd" : "sender", tm, DMODE_NAME[driveMode()], tt, o2, bk, rt, gp, mf, wn);
     // flash writes wait while it's in boost or on the throttle (they freeze the display briefly)
     bool boosting = (boostValid() && gPsiFilt > -2.0f) ||
                     (fresh(F_PEDAL, ageFor(F_PEDAL)) ? val[F_PEDAL] > 35 : (fresh(F_THR, ageFor(F_THR)) && val[F_THR] > 35));

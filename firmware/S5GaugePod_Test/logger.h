@@ -40,6 +40,8 @@
 #include <FFat.h>
 #include <SD_MMC.h>
 #include <freertos/stream_buffer.h>
+#include <vector>
+#include "drive_sum.h"
 #ifndef LOGX_FAKE_FS
 #include <sys/stat.h>
 #endif
@@ -186,7 +188,7 @@ static void cleanup(Store &s) {
 // ---------------------------------------------------------------- writing (log task)
 static const char *HEADER =
   "ms,psi,peak_psi,vsig_V,rpm,throttle_pct,intake_F,coolant_F,oil_F,battery_V,timing_deg,map_kPa,baro_kPa,speed_kmh,page,lat_g,lon_g,map_target_kPa,knock_deg,knock_cyl,gear,pedal_pct,bypass_deg,"
-  "hpfp_psi,hpfp_target_psi,lpfp_psi,afr_bank1,afr_bank2,afr_target,cat1_F,cat2_F,ambient_F,precharger_F,ic_pump_pct,injector_duty_pct,boost_source,trans,drive_mode,gbx_1259_F,gbx_125A_F,gbx_125B_F,diff_1306_F,diff_1307_F,o2_b1s2_V,o2_b2s2_V,brake,obd_rate,gbx_1035,gbx_1026\n";
+  "hpfp_psi,hpfp_target_psi,lpfp_psi,afr_bank1,afr_bank2,afr_target,cat1_F,cat2_F,ambient_F,precharger_F,ic_pump_pct,injector_duty_pct,boost_source,trans,drive_mode,gbx_1259_F,gbx_125A_F,gbx_125B_F,diff_1306_F,diff_1307_F,o2_b1s2_V,o2_b2s2_V,brake,obd_rate,gbx_1035,gbx_1026,misfire_c1,misfire_c2,misfire_c3,misfire_c4,misfire_c5,misfire_c6,warning\n";
 
 static volatile bool reopen = false;             // the card failed mid-drive: carry on in the flash
 
@@ -231,6 +233,62 @@ static void startFile() {
   lastSync = millis(); unsynced = true;
 }
 
+// ---------------------------------------------------------------- drive summaries (Logs tab)
+// One line per finished drive in drives.idx next to the logs (see drive_sum.h). The log task fills
+// in one missing drive every few seconds while it's idle, newest first.
+static const char *IDX_NAME = "drives.idx";
+static const int IDX_MAX_LINES = 600;
+#ifndef LOGX_FAKE_FS
+static String idxPath(const Store &s) { return String(s.mount) + "/" + IDX_NAME; }
+// every line of a store's index: cb(name, summary)
+template <class F> static void forEachSum(const Store &s, F cb) {
+  if (!s.ok) return;
+  FILE *f = fopen(idxPath(s).c_str(), "r");
+  if (!f) return;
+  char l[160], nm[24]; dsum::Sum x;
+  while (fgets(l, sizeof(l), f)) if (dsum::parse(l, nm, sizeof(nm), x)) cb(nm, x);
+  fclose(f);
+}
+// summarize one log that isn't in the index yet; true if it did (so one file per call)
+static bool sumOne(Store &s) {
+  if (!s.ok) return false;
+  std::vector<String> have; int lines = 0;
+  forEachSum(s, [&](const char *nm, const dsum::Sum &) { have.push_back(String(nm)); lines++; });
+  String pick; uint32_t pickK = 0;
+  forEachLog(s, [&](const String &n, uint32_t k, uint32_t) {
+    if (isRecording(s, n) || k <= pickK) return;
+    for (auto &h : have) if (h == n) return;
+    pick = n; pickK = k;
+  });
+  if (!pickK) return false;
+  dsum::Acc a; static char l[1024];
+  FILE *f = fopen((String(s.mount) + "/" + pick).c_str(), "r");
+  if (!f) return false;
+  while (fgets(l, sizeof(l), f)) dsum::line(a, l);
+  fclose(f);
+  dsum::Sum x = dsum::finish(a);
+  char out[160]; dsum::format(pick.c_str(), x, out, sizeof(out));
+  if (lines >= IDX_MAX_LINES) {                    // keep it short: only drives whose logs are still there
+    String tmp = idxPath(s) + ".tmp";
+    FILE *in = fopen(idxPath(s).c_str(), "r"), *o = fopen(tmp.c_str(), "w");
+    if (in && o) {
+      char nm[24]; dsum::Sum y;
+      while (fgets(l, sizeof(l), in)) if (dsum::parse(l, nm, sizeof(nm), y) && fileExists(s, String(nm))) fputs(l, o);
+    }
+    if (in) fclose(in);
+    if (o) { fclose(o); remove(idxPath(s).c_str()); rename(tmp.c_str(), idxPath(s).c_str()); }
+  }
+  FILE *o = fopen(idxPath(s).c_str(), "a");
+  if (!o) return false;
+  fputs(out, o); fclose(o);
+  Serial.printf("[log] summed up %s: %s", pick.c_str(), out);
+  return true;
+}
+#else
+template <class F> static void forEachSum(const Store &, F) {}
+static bool sumOne(Store &) { return false; }
+#endif
+
 // One pass of the log task (every 100 ms). Split out so tools/log_test.cpp can drive it.
 static void taskStep() {
   static uint8_t chunk[SECTOR];
@@ -241,6 +299,12 @@ static void taskStep() {
   if (open && cur && (cur->sd || !busy) && millis() - lastSpace > 30000) {
     lastSpace = millis();
     if (freeOf(*cur) < 600000) { cleanup(*cur); refreshFree(); }
+  }
+  // drive summaries: one missing drive every 5 s, never writing to the internal flash on boost
+  static uint32_t lastSum = 0;
+  if (fsOk && !openReq && !closeReq && millis() - lastSum > 5000) {
+    lastSum = millis();
+    for (Store *st : {&card, &flash}) if (st->ok && (st->sd || !busy) && sumOne(*st)) break;
   }
   for (int pass = 0; pass < 32; pass++) {          // "continue" = go round again straight away
     bool closing = closeReq, syncing = syncReq || closing;

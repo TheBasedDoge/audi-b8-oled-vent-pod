@@ -85,6 +85,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .logs .at { margin-left: 8px; font-size: .75rem; color: var(--muted); }
 .logs .when { font-size: .75rem; color: var(--muted); white-space: nowrap; }
 .logs .rec { color: var(--red); font-size: .85rem; }
+.logs .dsum { display: block; color: var(--muted); font-size: .78rem; margin-top: 3px; line-height: 1.4; }
+.logs .dsum .dw { display: block; color: var(--amber); }
 .chart { padding: 12px; margin-top: 14px; }
 .chart canvas { width: 100%; height: 220px; display: block; }
 .chart .facts { margin-top: 10px; }
@@ -97,7 +99,7 @@ pre.reply { background: var(--bg); border: 1px solid var(--line); border-radius:
 
 /* bottom tabs */
 nav { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: rgba(23,25,28,.96); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); backdrop-filter: blur(8px); }
-nav button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: 14px 4px 16px; font-size: .95rem; }
+nav button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: 14px 2px 16px; font-size: .86rem; min-width: 0; }
 nav button[aria-selected=true] { color: var(--ink); box-shadow: inset 0 2px 0 var(--chrome); }
 section[hidden] { display: none; }
 .toast { position: fixed; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--chrome); color: #17191c; padding: 9px 14px; border-radius: 10px; font-size: .92rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
@@ -160,6 +162,25 @@ section[hidden] { display: none; }
 .hchart .ro { color: var(--muted); font-size: .8rem; min-height: 1.2em; font-variant-numeric: tabular-nums; }
 .hchart .ro b { color: var(--ink); font-weight: 600; }
 .usualk { display: grid; grid-template-columns: repeat(var(--nb, 11), minmax(0, 1fr)); gap: 3px; font-size: .68rem; color: var(--muted); text-align: center; margin-top: 4px; font-variant-numeric: tabular-nums; }
+/* service (maintenance minder) */
+.svc { list-style: none; padding: 0; margin: 0; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.svc > li { background: var(--dial-2); border-top: 1px solid var(--line); }
+.svc > li:first-child { border-top: 0; }
+.svc .hd { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; padding: 12px; width: 100%; text-align: left; background: transparent; border: 0; border-radius: 0; }
+.svc .hd .m { font-size: .98rem; }
+.svc .hd .d { grid-column: 1 / -1; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.svc .bar { grid-column: 1 / -1; height: 5px; border-radius: 3px; background: var(--bg); overflow: hidden; }
+.svc .bar div { height: 100%; background: var(--chrome); }
+.svc .bar.soon div { background: var(--amber); } .svc .bar.due div { background: var(--red); }
+.svc li.off .hd .m { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line); }
+.svc .ed { padding: 0 12px 12px; }
+.svc .ed .field { grid-template-columns: minmax(0, 1fr) 9.5rem; }
+.svc .ed input[type=date] { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color-scheme: dark; }
+.svc .ed .row { margin-top: 12px; }
+.verdict.soon { color: var(--amber); } .verdict.due { color: var(--red); }
+.svch td { font-size: .88rem; }
+.svch td.when { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); }
+.svch td .nt { display: block; color: var(--muted); font-size: .8rem; }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
 </style>
 </head>
@@ -226,6 +247,9 @@ section[hidden] { display: none; }
     <ul class="hsum" id="h-sum"></ul>
     <p class="note" id="h-ctx"></p>
     <div id="h-charts"></div>
+    <h2>Misfires</h2>
+    <p class="note" id="m-head">The ECU counts misfires on each cylinder. The pod reads one cylinder every 10 seconds while cruising.</p>
+    <ul class="hsum" id="m-sum"></ul>
     <h2>Catalysts</h2>
     <p class="note" id="c-head">The ECU's own catalyst test, saved each time it produces a new result (about once a drive, during a steady cruise). Lower is better; it fails at 100 % of its limit.</p>
     <ul class="hsum" id="c-sum"></ul>
@@ -234,6 +258,31 @@ section[hidden] { display: none; }
       <button id="b-hbase">Set a new baseline</button><button id="b-hcsv">Download CSV</button><button id="b-hclear" class="warn">Clear history</button>
     </div>
     <p class="note">Set a new baseline after changing something on purpose (a pulley, a tune, plugs), so the trends compare against the car as it is now.</p>
+  </section>
+
+  <!-- ============================== Service -->
+  <section id="tab-svc" hidden>
+    <p class="note" id="sv-head">Reading the maintenance list…</p>
+    <p class="alert" id="sv-fail" hidden>The pod couldn't save the last change (its settings memory may be full). Export a backup.</p>
+    <ul class="svc" id="sv-list"></ul>
+    <p class="note">Tap a job to change it. Each one is due after its miles or its months, whichever comes first; amber means within 10 % of the miles (at least 300) or 30 days. The pod shows the closest one under the badge at key-on, and anything due as a message once you're stopped.</p>
+    <h2>Add a job</h2>
+    <div class="dial calib">
+      <div class="field"><label for="sv-an">Name</label><input type="text" id="sv-an" maxlength="23" placeholder="PCV valve"></div>
+      <div class="field"><label for="sv-as">On the pod<span>Short, capitals</span></label><input type="text" id="sv-as" maxlength="15" placeholder="PCV VALVE"></div>
+      <div class="field"><label for="sv-ami">Every (miles)<span>0 = not by miles</span></label><input type="number" id="sv-ami" min="0" max="500000" step="500" value="0"></div>
+      <div class="field"><label for="sv-amo">Every (months)<span>0 = not by time</span></label><input type="number" id="sv-amo" min="0" max="240" value="0"></div>
+      <div class="row" style="margin-top:12px"><button id="sv-add" class="primary">Add</button></div>
+    </div>
+    <h2>Done</h2>
+    <p class="note" id="sv-hnote">Every job marked done, newest first (the last 30).</p>
+    <table class="logs svch"><tbody id="sv-hist"></tbody></table>
+    <h2>Backup</h2>
+    <p class="note">The list lives in the pod's settings memory, which a firmware update keeps. Export a copy anyway; Import puts one back (it replaces the jobs and adds its history).</p>
+    <div class="row">
+      <button id="sv-exp">Export</button><button id="sv-imp">Import</button><input type="file" id="sv-file" accept="application/json,.json" hidden>
+      <button id="sv-reset" class="warn">Reset to the default list</button>
+    </div>
   </section>
 
   <!-- ============================== Settings -->
@@ -357,6 +406,7 @@ section[hidden] { display: none; }
   <button role="tab" aria-selected="true" data-tab="live">Live</button>
   <button role="tab" aria-selected="false" data-tab="runs">Runs</button>
   <button role="tab" aria-selected="false" data-tab="health">Health</button>
+  <button role="tab" aria-selected="false" data-tab="svc">Service</button>
   <button role="tab" aria-selected="false" data-tab="logs">Logs</button>
   <button role="tab" aria-selected="false" data-tab="set">Settings</button>
   <button role="tab" aria-selected="false" data-tab="obd">OBD</button>
@@ -378,7 +428,8 @@ section[hidden] { display: none; }
   document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
     tab = b.dataset.tab;
     document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-selected", String(x === b)));
-    for (const t of ["live", "runs", "health", "logs", "set", "obd"]) $("tab-" + t).hidden = t !== tab;
+    for (const t of ["live", "runs", "health", "svc", "logs", "set", "obd"]) $("tab-" + t).hidden = t !== tab;
+    if (tab === "svc") loadSvc();
     if (tab === "health") loadHealth();
     if (tab === "obd") loadSelf();
     if (tab === "logs") loadLogs();
@@ -525,6 +576,7 @@ section[hidden] { display: none; }
 
   function renderLive(d) {
     live = d;
+    if (tab === "health") renderMis();
     $("link").classList.add("on");
     const vac = d.text < 0, show = vac ? -d.text * INHG : d.text;
     $("boost").textContent = show.toFixed(1);
@@ -740,8 +792,16 @@ section[hidden] { display: none; }
     const endTxt = (f) => { const e = ended(f); return e ? e.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + e.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""; };
     const pad = (n) => String(n).padStart(2, "0");
     const saveAs = (f) => { const e = ended(f); return e ? `${f.n.replace(".csv", "")}_${e.getFullYear()}-${pad(e.getMonth() + 1)}-${pad(e.getDate())}_${pad(e.getHours())}${pad(e.getMinutes())}.csv` : f.n; };
+    // the drive in one line (worked out by the pod from the log, a few seconds after the next start)
+    const sumTxt = (f) => {
+      const m = f.sum; if (!m) return "";
+      const mins = Math.round(m.secs / 60);
+      const parts = [mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`, `${m.mi.toFixed(1)} mi`,
+                     m.pulls ? `${m.pulls} pull${m.pulls === 1 ? "" : "s"}` : "", m.peak >= 1 ? `${m.peak.toFixed(1)} psi` : "", m.rpm ? `${Number(m.rpm).toLocaleString("en-US")} rpm` : ""].filter(Boolean);
+      return `<small class="dsum">${parts.join(" · ")}${m.warn ? `<span class="dw">${esc(m.warn.replace(/ x(\d+)/g, " \u00d7$1"))}</span>` : ""}</small>`;
+    };
     $("loglist").innerHTML = d.files.length ? d.files.map(f =>
-      `<tr><td class="n">${f.n.replace(".csv", "")}${both ? `<small class="at">${f.at === "sd" ? "SD" : "flash"}</small>` : ""}${f.t ? `<br><small class="when" title="when the drive ended">${endTxt(f)}</small>` : ""}</td><td class="s">${(f.s / 1024).toFixed(0)} KB</td>
+      `<tr><td class="n">${f.n.replace(".csv", "")}${both ? `<small class="at">${f.at === "sd" ? "SD" : "flash"}</small>` : ""}${f.t ? `<br><small class="when" title="when the drive ended">${endTxt(f)}</small>` : ""}${sumTxt(f)}</td><td class="s">${(f.s / 1024).toFixed(0)} KB</td>
        <td class="a">${f.rec ? `<span class="rec">Recording</span>` :
          `<button data-v="${q(f)}">View</button> <a class="btn" href="/log?${q(f)}" download="${saveAs(f)}">Save</a> <button data-d="${q(f)}" data-n="${f.n}" class="warn">Delete</button>`}</td></tr>`).join("")
       : `<tr><td>No drives logged yet. A log starts when the engine runs.</td></tr>`;
@@ -1035,10 +1095,35 @@ section[hidden] { display: none; }
     for (const p of pts) g += `<circle cx="${X(p.i).toFixed(1)}" cy="${Y(p.y).toFixed(1)}" r="3" fill="var(--chrome)" fill-opacity=".55"/>`;
     const roll = pts.map((p, k) => [p.i, median(pts.slice(Math.max(0, k - 2), k + 3).map(q => q.y))]);
     g += `<polyline points="${roll.map(([i, y]) => X(i).toFixed(1) + "," + Y(y).toFixed(1)).join(" ")}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round"/>`;
+    // services from the Service tab, where they fall between pulls (by miles, else by date)
+    for (const h of hMarks) {
+      const at = recs.findIndex(r => h.mi ? (mi(r.odo) || 0) >= h.mi : (r.when && h.day && r.when >= h.day * 86400));
+      if (at <= 0) continue;                                     // before the first pull, or after the last
+      const x = (X(at - 1) + X(at)) / 2;
+      g += `<line x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${T}" y2="${H - B}" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="2 3"><title>${esc(h.name)}${h.mi ? ", " + h.mi.toLocaleString() + " mi" : ""}</title></line>`;
+      g += `<path d="M${(x - 4).toFixed(1)} ${T} h8 l-4 5 z" fill="var(--amber)"><title>${esc(h.name)}</title></path>`;
+    }
     g += `<line class="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--chrome)" stroke-width="1" visibility="hidden"/>`;
     return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(m.name)} for each pull" data-n="${n}" data-l="${L}" data-r="${R}" data-w="${W}">${g}</svg>`;
   }
+  // misfire counts per cylinder, from the live data
+  function renderMis() {
+    const m = live && live.mis;
+    if (!m || m.ok === -1 || m.age === null) {
+      $("m-head").textContent = m && m.ok === 0 ? "This ECU doesn't offer misfire counts per cylinder (Mode 06, monitors A2 to A7)."
+        : "No misfire counts yet: they come in once OBD is running, one cylinder every 10 seconds while cruising.";
+      $("m-sum").innerHTML = ""; return;
+    }
+    const cur = m.cur, avg = m.avg, worst = Math.max(...cur.filter(v => v != null), 0);
+    $("m-head").textContent = `This drive, by cylinder, and the ECU's average over the last 10 drives. ${worst ? "Any steady count on one cylinder points at its plug, coil or injector." : "No misfires counted this drive."}`;
+    $("m-sum").innerHTML = cur.map((v, c) => {
+      const a = avg[c], cls = v == null ? "na" : v >= 10 ? "bad" : v > 0 ? "watch" : "ok";
+      return `<li><span class="m">Cylinder ${c + 1}</span><span class="verdict ${cls}">${v == null ? "Not read" : v === 0 ? "None" : v + " this drive"}</span>` +
+             `<span class="d">${a == null ? "" : `Average of the last 10 drives: ${a}`}</span></li>`;
+    }).join("");
+  }
   function renderHealth() {
+    renderMis();
     const d = hData;
     if (!d || !d.recs.length) {
       $("h-head").textContent = "No pulls saved yet. Each pull you make (full throttle, a couple of seconds) is added here once the car is calm again.";
@@ -1113,7 +1198,9 @@ section[hidden] { display: none; }
     const CM = [{ id: "cat1", name: "Catalyst, bank 1", unit: "%", dec: 1 }, { id: "cat2", name: "Catalyst, bank 2", unit: "%", dec: 1 }];
     $("c-charts").innerHTML = cats.length >= 2 ? CM.map(m => `<div class="dial hchart"><h3>${m.name}<span>% of the limit</span></h3>${chartSvg(m, cats, new Set())}</div>`).join("") : "";
   }
+  let hMarks = [];                                   // services done (Service tab), drawn on the charts
   async function loadHealth() {
+    try { const sv = await get("/api/svc"); hMarks = (sv.hist || []).filter(h => h.mi || h.day); } catch (e) { hMarks = []; }
     try { const rc = await fetch("/cats.bin", { cache: "no-store" }); renderCats(rc.ok ? parseCats(await rc.arrayBuffer()) : []); } catch (e) {}
     try {
       const r = await fetch("/health.bin", { cache: "no-store" });
@@ -1135,6 +1222,115 @@ section[hidden] { display: none; }
 
   loadSettings().catch(() => {});
   poll(); loadObd(); loadScan();
+
+  // ---------------------------------------------------------- service (maintenance minder)
+  const DAY = 86400000;
+  const dayStr = (d) => d ? new Date(d * DAY).toISOString().slice(0, 10) : "";
+  const strDay = (t) => { if (!t) return 0; const [y, m, d] = t.split("-").map(Number); return Math.round(Date.UTC(y, m - 1, d) / DAY); };
+  const localToday = () => { const n = new Date(); return Math.round(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) / DAY); };
+  const n0 = (x) => Number(x).toLocaleString("en-US");
+  const span = (d) => d >= 60 ? `${Math.round(d / 30.44)} months` : `${d} day${d === 1 ? "" : "s"}`;
+  const every = (it) => [it.mi ? `${n0(it.mi)} mi` : "", it.mo ? `${it.mo} months` : ""].filter(Boolean).join(" or ") || "no interval";
+  let svc = null, svOpen = -1;
+  const PILL = [["Off", "na"], ["Not entered", "na"], ["OK", "ok"], ["Soon", "soon"], ["Due", "due"]];
+
+  function svLine(it) {
+    if (!it.en) return `Switched off. Every ${every(it)}.`;
+    const last = it.lastDay || it.lastMi ? `Last done ${[it.lastDay ? dayStr(it.lastDay) : "", it.lastMi ? `at ${n0(it.lastMi)} mi` : ""].filter(Boolean).join(" ")}` : "";
+    if (it.st < 2) return `Every ${every(it)}. ${last ? last + ". " : ""}${svc.odo ? "Tap to enter when it was last done." : "Waiting for the odometer and the clock."}`;
+    const parts = [];
+    if (it.leftMi !== null) parts.push(it.leftMi >= 0 ? `${n0(it.leftMi)} mi left` : `${n0(-it.leftMi)} mi over`);
+    if (it.leftDays !== null) parts.push(it.leftDays >= 0 ? `${span(it.leftDays)} left` : `${span(-it.leftDays)} over`);
+    return `${parts.join(", ")}. ${last}. Every ${every(it)}.`;
+  }
+
+  async function loadSvc() {
+    try { svc = await get("/api/svc"); } catch (e) { $("sv-head").textContent = "The pod didn't answer."; return; }
+    renderSvc();
+  }
+  function renderSvc() {
+    const d = svc;
+    $("sv-head").textContent = d.odo ? `Odometer ${n0(d.odo)} mi${d.odoLive ? ", from the car" : ", last seen (the car isn't answering)"}.${d.today ? "" : " The pod's clock isn't set: dates count once it is."}`
+                                     : "No odometer yet: it comes from the car within a minute of OBD connecting. Until then you can still enter dates and miles.";
+    $("sv-fail").hidden = !d.saveFail;
+    const order = d.items.map((it, k) => k).sort((a, b) => {   // due first, then soon, by how much is used; off last
+      const A = d.items[a], B = d.items[b], rank = (x) => !x.en ? -1 : x.st;
+      return rank(B) - rank(A) || B.used - A.used || a - b;
+    });
+    $("sv-list").innerHTML = order.map(k => {
+      const it = d.items[k], [pt, pc] = PILL[it.en ? it.st : 0];
+      const bar = it.en && it.st >= 2 ? `<div class="bar ${it.st === 4 ? "due" : it.st === 3 ? "soon" : ""}"><div style="width:${Math.min(100, it.used * 100).toFixed(0)}%"></div></div>` : "";
+      const ed = svOpen === k ? `<div class="ed">
+        <div class="field"><label for="sv-en">Remind me</label><input type="checkbox" id="sv-en" ${it.en ? "checked" : ""}></div>
+        <div class="field"><label for="sv-mi">Every (miles)<span>0 = not by miles${it.builtin && it.defMi ? `; default ${n0(it.defMi)}` : ""}</span></label><input type="number" id="sv-mi" min="0" max="500000" step="500" value="${it.mi}"></div>
+        <div class="field"><label for="sv-mo">Every (months)<span>0 = not by time${it.builtin && it.defMo ? `; default ${it.defMo}` : ""}</span></label><input type="number" id="sv-mo" min="0" max="240" value="${it.mo}"></div>
+        <div class="field"><label for="sv-ld">Last done</label><input type="date" id="sv-ld" value="${dayStr(it.lastDay)}"></div>
+        <div class="field"><label for="sv-lm">At (miles)</label><input type="number" id="sv-lm" min="0" max="2000000" step="1" value="${it.lastMi || ""}" placeholder="odometer"></div>
+        <div class="field"><label for="sv-nt">Note<span>Parts, spec, shop</span></label><input type="text" id="sv-nt" maxlength="47" value="${esc(it.note)}"></div>
+        <div class="field"><label for="sv-nm">Name</label><input type="text" id="sv-nm" maxlength="23" value="${esc(it.name)}"></div>
+        <div class="field"><label for="sv-sh">On the pod</label><input type="text" id="sv-sh" maxlength="15" value="${esc(it.short)}"></div>
+        <div class="row">
+          <button class="primary" data-sv="done">Done today</button><button data-sv="save">Save</button>
+          ${it.builtin && (it.mi !== it.defMi || it.mo !== it.defMo) ? `<button data-sv="default">Default interval</button>` : ""}
+          ${it.builtin ? "" : `<button class="warn" data-sv="del">Delete</button>`}
+        </div></div>` : "";
+      return `<li class="${it.en ? "" : "off"}" data-k="${k}"><button class="hd" aria-expanded="${svOpen === k}"><span class="m">${esc(it.name)}</span><span class="verdict ${pc}">${pt}</span>${bar}<span class="d">${esc(svLine(it))}${it.note ? `<br>${esc(it.note)}` : ""}</span></button>${ed}</li>`;
+    }).join("");
+    $("sv-list").querySelectorAll("li .hd").forEach(b => b.onclick = () => { const k = +b.parentNode.dataset.k; svOpen = svOpen === k ? -1 : k; renderSvc(); });
+    $("sv-list").querySelectorAll("[data-sv]").forEach(b => b.onclick = () => svAct(b.dataset.sv));
+    $("sv-hist").innerHTML = d.hist.length ? d.hist.map((h, j) => `<tr><td class="when">${h.day ? dayStr(h.day) : "no date"}<br>${h.mi ? n0(h.mi) + " mi" : ""}</td><td>${esc(h.name)}${h.note ? `<span class="nt">${esc(h.note)}</span>` : ""}</td><td class="a"><button data-hj="${j}" aria-label="Delete this entry">Delete</button></td></tr>`).join("")
+                                       : `<tr><td class="s" colspan="3" style="text-align:left">Nothing marked done yet.</td></tr>`;
+    $("sv-hist").querySelectorAll("[data-hj]").forEach(b => b.onclick = () => { if (confirm("Delete this entry?")) post("/api/svc", { do: "histdel", j: b.dataset.hj }).then(svAfter); });
+  }
+  function svAfter(r) { if (r && r.ok === false) toast(r.error || "Not changed"); else toast("Saved"); setTimeout(loadSvc, 300); }
+  function svAct(what) {
+    const k = svOpen, it = svc.items[k];
+    if (what === "save") {
+      post("/api/svc", { do: "set", i: k, en: $("sv-en").checked ? 1 : 0, mi: $("sv-mi").value || 0, mo: $("sv-mo").value || 0,
+                         lastDay: strDay($("sv-ld").value), lastMi: $("sv-lm").value || 0, note: $("sv-nt").value, name: $("sv-nm").value, short: $("sv-sh").value }).then(svAfter);
+    } else if (what === "done") {
+      const odo = svc.odo || +$("sv-lm").value || 0, day = localToday();
+      if (!confirm(`Mark "${it.name}" done today${odo ? ` at ${n0(odo)} mi` : ""}?`)) return;
+      post("/api/svc", { do: "done", i: k, day, odo, note: $("sv-nt").value.slice(0, 31) }).then(r => { svOpen = -1; svAfter(r); });
+    } else if (what === "default") post("/api/svc", { do: "default", i: k }).then(svAfter);
+    else if (what === "del" && confirm(`Delete "${it.name}"? Its history stays.`)) post("/api/svc", { do: "del", i: k }).then(r => { svOpen = -1; svAfter(r); });
+  }
+  $("sv-add").onclick = () => {
+    const name = $("sv-an").value.trim(); if (!name) { toast("Give it a name"); return; }
+    post("/api/svc", { do: "add", name, short: $("sv-as").value.trim() || name.slice(0, 15), mi: $("sv-ami").value || 0, mo: $("sv-amo").value || 0 })
+      .then(r => { if (r.ok) { $("sv-an").value = $("sv-as").value = ""; $("sv-ami").value = $("sv-amo").value = 0; } svAfter(r); });
+  };
+  $("sv-exp").onclick = async () => {
+    const d = await get("/api/svc");
+    const out = { kind: "s5pod-service", version: 1, exported: new Date().toISOString(), odo: d.odo,
+                  items: d.items.map(({ name, short, note, mi, mo, en, builtin, lastMi, lastDay }) => ({ name, short, note, mi, mo, en, builtin, lastMi, lastDay: dayStr(lastDay) })),
+                  history: d.hist.map(h => ({ date: dayStr(h.day), mi: h.mi, name: h.name, note: h.note })) };
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], { type: "application/json" }));
+    a.download = `s5pod-service-${new Date().toISOString().slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href);
+  };
+  $("sv-imp").onclick = () => $("sv-file").click();
+  $("sv-file").onchange = async () => {
+    const f = $("sv-file").files[0]; $("sv-file").value = ""; if (!f) return;
+    let b; try { b = JSON.parse(await f.text()); } catch (e) { toast("Not a backup file"); return; }
+    if (b.kind !== "s5pod-service" || !Array.isArray(b.items)) { toast("Not a pod service backup"); return; }
+    if (!confirm(`Replace the list with this backup (${b.items.length} jobs, ${(b.history || []).length} done)?`)) return;
+    await post("/api/svc", { do: "reset" }); await post("/api/svc", { do: "histclear" });
+    let d = await get("/api/svc");
+    for (const it of b.items) {
+      let k = d.items.findIndex(x => x.builtin && x.name === it.name);
+      if (k < 0 && it.builtin) k = d.items.findIndex(x => x.builtin && x.short === it.short);
+      if (k < 0) { await post("/api/svc", { do: "add", name: it.name, short: it.short, mi: it.mi, mo: it.mo }); d = await get("/api/svc"); k = d.items.length - 1; }
+      await post("/api/svc", { do: "set", i: k, name: it.name, short: it.short, note: it.note || "", mi: it.mi, mo: it.mo, en: it.en ? 1 : 0, lastMi: it.lastMi || 0, lastDay: strDay(it.lastDay) });
+    }
+    d = await get("/api/svc");
+    for (const h of (b.history || []).slice().reverse()) {           // oldest first: each one goes on top
+      const k = d.items.findIndex(x => x.name === h.name);
+      await post("/api/svc", { do: "histadd", i: k, name: h.name, note: h.note || "", day: strDay(h.date), odo: h.mi || 0 });
+    }
+    toast("Backup restored"); loadSvc();
+  };
+  $("sv-reset").onclick = () => { if (confirm("Put the default list back? Your own jobs, intervals and last-done entries go; the history stays.")) post("/api/svc", { do: "reset" }).then(svAfter); };
 })();
 </script>
 </body>

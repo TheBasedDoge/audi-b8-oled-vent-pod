@@ -89,6 +89,13 @@ static void hLive() {
   s += ",\"held\":"; s += logx::held ? "true" : "false"; s += "}";
   if (alertOn >= 0) { s += ",\"warn\":{\"text\":\""; s += jesc(gWatch.a[alertOn].text); s += "\",\"red\":"; s += gWatch.a[alertOn].sev >= 2 ? "true" : "false"; s += "}"; }
   s += ",\"pulls\":"; s += pullHistN;
+  {                                              // misfire counts per cylinder (null = not read / not offered)
+    s += ",\"mis\":{\"ok\":"; s += (int)obd::misOk;
+    s += ",\"age\":"; s += obd::misAt ? String((millis() - obd::misAt) / 1000) : String("null");
+    s += ",\"cur\":["; for (int c = 0; c < 6; c++) { if (c) s += ","; int v = obd::misCur[c]; s += v >= 0 ? String(v) : String("null"); }
+    s += "],\"avg\":["; for (int c = 0; c < 6; c++) { if (c) s += ","; int v = obd::misAvg[c]; s += v >= 0 ? String(v) : String("null"); }
+    s += "]}";
+  }
   s += ",\"runs\":"; s += runsVer;
   s += ",\"hv\":"; s += healthVer;
   s += ",\"cold\":"; s += gr::has(gColdOilF) ? jnum(gColdOilF, 0) : String("null");
@@ -234,11 +241,21 @@ static void hLogs() {
     if (!have) list.push_back({String(curName + 1), curBytes, logNum(String(curName + 1)), cur->id, true, 0u});
   }
   std::sort(list.begin(), list.end(), [](const E &a, const E &b) { return a.k > b.k; });
+  // each drive's summary, if the log task has made it yet (drives.idx on each storage)
+  struct SumE { String n; const char *st; dsum::Sum x; };
+  std::vector<SumE> sums;
+  for (Store *st : {&card, &flash}) forEachSum(*st, [&](const char *nm, const dsum::Sum &x) { sums.push_back({String(nm), st->id, x}); });
   bool first = true;
   for (auto &e : list) {
     if (!first) s += ",";
     first = false;
-    s += "{\"n\":\"" + e.n + "\",\"s\":" + String(e.size) + ",\"at\":\"" + e.st + "\",\"rec\":" + (e.rec ? "true" : "false") + ",\"t\":" + String(e.t) + "}";
+    s += "{\"n\":\"" + e.n + "\",\"s\":" + String(e.size) + ",\"at\":\"" + e.st + "\",\"rec\":" + (e.rec ? "true" : "false") + ",\"t\":" + String(e.t);
+    for (auto &m : sums) if (m.n == e.n && !strcmp(m.st, e.st)) {
+      s += ",\"sum\":{\"secs\":" + String(m.x.secs) + ",\"mi\":" + String(m.x.miles, 1) + ",\"pulls\":" + String(m.x.pulls);
+      s += ",\"peak\":" + String(m.x.peak, 1) + ",\"rpm\":" + String(m.x.maxRpm) + ",\"warn\":\"" + jesc(m.x.warn) + "\"}";
+      break;
+    }
+    s += "}";
   }
   s += "]}";
   sendJson(s);
@@ -580,6 +597,101 @@ static void hHealthPost() {
   sendJson("{\"ok\":true}");
 }
 
+// ---------------------------------------------------------------- maintenance minder (Service tab)
+static void hSvcGet() {
+  static svc::Book c;                            // static: too big for the web task's stack
+  svcSnapshot(c);
+  uint32_t mi = odoMiNow(), today = todayDays();
+  uint32_t at = obd::odoAt;
+  bool live = at && millis() - at < 600000;
+  String s;
+  s.reserve(4096);
+  s = "{\"odo\":" + String(mi) + ",\"odoLive\":" + (live ? "true" : "false") + ",\"today\":" + String(today);
+  s += ",\"saveFail\":"; s += svcSaveFail ? "true" : "false";
+  s += ",\"items\":[";
+  for (int k = 0; k < c.n; k++) {
+    const svc::Item &i = c.it[k];
+    svc::Due d = svc::due(i, mi, today);
+    if (k) s += ",";
+    s += "{\"name\":\"" + jesc(i.name) + "\",\"short\":\"" + jesc(i.shortName) + "\",\"note\":\"" + jesc(i.note) + "\"";
+    s += ",\"mi\":" + String(i.intMi) + ",\"mo\":" + String(i.intMo) + ",\"en\":" + String(i.enabled) + ",\"builtin\":" + String(i.builtin);
+    s += ",\"defMi\":" + String((uint32_t)i.defMi * 100) + ",\"defMo\":" + String(i.defMo);
+    s += ",\"lastMi\":" + String(i.lastMi) + ",\"lastDay\":" + String(i.lastDay);
+    s += ",\"st\":" + String((int)d.st) + ",\"used\":" + String(d.used, 3);
+    s += ",\"leftMi\":" + (d.haveMi ? String(d.leftMi) : String("null"));
+    s += ",\"leftDays\":" + (d.haveDays ? String(d.leftDays) : String("null")) + "}";
+  }
+  s += "],\"hist\":[";
+  for (int j = 0; j < c.nh; j++) {
+    const svc::Hist &h = c.h[j];
+    if (j) s += ",";
+    s += "{\"day\":" + String(h.day) + ",\"mi\":" + String(h.mi) + ",\"item\":" + String(h.item == 255 ? -1 : (int)h.item);
+    s += ",\"name\":\"" + jesc(h.name) + "\",\"note\":\"" + jesc(h.note) + "\"}";
+  }
+  s += "]}";
+  sendJson(s);
+}
+static void hSvcPost() {
+  // every argument first: reading one allocates, which mustn't happen with the lock held
+  String d = server.arg("do");
+  auto num = [](const char *a, long def) -> long { return server.hasArg(a) && server.arg(a).length() ? server.arg(a).toInt() : def; };
+  auto txt = [](const char *a, char *out, size_t n) { out[0] = 0; if (server.hasArg(a)) snprintf(out, n, "%s", server.arg(a).c_str()); };
+  const int k = (int)num("i", -1), j = (int)num("j", -1);
+  const long aMi = num("mi", -1), aMo = num("mo", -1), aEn = num("en", -1), aLastMi = num("lastMi", -1), aLastDay = num("lastDay", -1);
+  const bool hasName = server.hasArg("name"), hasShort = server.hasArg("short"), hasNote = server.hasArg("note");
+  char nm[24], sh[16], nt[48];
+  txt("name", nm, sizeof(nm)); txt("short", sh, sizeof(sh)); txt("note", nt, sizeof(nt));
+  for (char *c = sh; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;   // the pod's font is in capitals
+  const uint32_t today = todayDays(), odo = odoMiNow();
+  const long aDay = num("day", today), aOdo = num("odo", odo);
+
+  static svc::Book f;                              // the default list, for "reset" (static: 3.6 KB)
+  if (d == "reset") svc::defaults(f);
+  bool ok = true, items = false, hist = false;
+  portENTER_CRITICAL(&svcMux);
+  svc::Book &b = gSvc;
+  const bool inRange = k >= 0 && k < b.n;
+  if (d == "set" && inRange) {                     // edit a job: any field that's sent
+    svc::Item &i = b.it[k];
+    if (hasName && nm[0]) memcpy(i.name, nm, sizeof(nm));
+    if (hasShort && sh[0]) memcpy(i.shortName, sh, sizeof(sh));
+    if (hasNote) memcpy(i.note, nt, sizeof(nt));
+    if (aMi >= 0 && aMi <= 500000) i.intMi = (uint32_t)aMi;
+    if (aMo >= 0 && aMo <= 240) i.intMo = (uint16_t)aMo;
+    if (aEn >= 0) i.enabled = aEn ? 1 : 0;
+    if (aLastMi >= 0 && aLastMi < 2000000) i.lastMi = (uint32_t)aLastMi;
+    if (aLastDay >= 0 && aLastDay < 100000) i.lastDay = (uint32_t)aLastDay;
+    items = true;
+  } else if (d == "done" && inRange) {             // done today at the current odometer (or as given)
+    ok = svc::markDone(b, k, aDay > 0 ? (uint32_t)aDay : 0, aOdo > 0 ? (uint32_t)aOdo : 0, nt);
+    items = hist = ok;
+  } else if (d == "add") {
+    ok = svc::addItem(b, nm, sh, aMi > 0 ? (uint32_t)aMi : 0, aMo > 0 ? (uint16_t)aMo : 0) >= 0;
+    items = ok;
+  } else if (d == "del" && inRange) {
+    ok = svc::delItem(b, k); items = hist = ok;
+  } else if (d == "default" && inRange) {
+    svc::toDefault(b.it[k]); items = true;
+  } else if (d == "histclear") {                  // restoring a backup: its history replaces this one
+    b.nh = 0; hist = true;
+  } else if (d == "histdel") {
+    ok = svc::delHist(b, j); hist = ok;
+  } else if (d == "histadd") {                     // restoring a backup: one history entry
+    svc::addHist(b, inRange ? k : -1, aDay > 0 ? (uint32_t)aDay : 0, aOdo > 0 ? (uint32_t)aOdo : 0, nt);
+    if (nm[0]) { memcpy(b.h[0].name, nm, sizeof(b.h[0].name) - 1); b.h[0].name[sizeof(b.h[0].name) - 1] = 0; }
+    hist = true;
+  } else if (d == "reset") {                       // back to the default list (history kept, by name)
+    memcpy(f.h, b.h, sizeof(f.h)); f.nh = b.nh;
+    for (int x = 0; x < f.nh; x++) f.h[x].item = 255;
+    memcpy(&b, &f, sizeof(b)); items = hist = true;
+  } else ok = false;
+  portEXIT_CRITICAL(&svcMux);
+  if (items) svcItemsDirty = true;
+  if (hist) svcHistDirty = true;
+  if (!ok) { server.send(400, "application/json", "{\"ok\":false,\"error\":\"Not changed (the list is full, or that job can't be deleted).\"}"); return; }
+  sendJson("{\"ok\":true}");
+}
+
 static void hRuns() {
   static RunStore c;                             // static: too big for the web task's stack
   portENTER_CRITICAL(&runsMux); c = gRuns; portEXIT_CRITICAL(&runsMux);
@@ -636,6 +748,8 @@ static void begin() {
   server.on("/api/scan", HTTP_POST, hScanPost);
   server.on("/scan.csv", HTTP_GET, hScanCsv);
   server.on("/api/time", HTTP_POST, hTime);
+  server.on("/api/svc", HTTP_GET, hSvcGet);
+  server.on("/api/svc", HTTP_POST, hSvcPost);
   const char *hdrs[] = {"X-Size"};
   server.collectHeaders(hdrs, 1);
   server.onNotFound([] { server.send(404, "text/plain", "Not here. Open http://192.168.4.1/"); });

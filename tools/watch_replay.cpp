@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     int pulls = w.pullsDone;
     w.step(in);
     for (int i = 0; i < A_N; i++) {
-      if (w.a[i].on && !was[i]) { raised++; printf("%7.1f s  %-5s %s\n", in.t, w.a[i].sev >= 2 ? "RED" : "amber", w.a[i].text); }
+      if (w.a[i].on && !was[i]) { raised++; printf("%7.1f s  %-5s %s%s\n", in.t, w.a[i].sev >= 2 ? "RED" : "amber", w.a[i].text, w.a[i].quiet ? "  (banner only)" : "  (pop-up)"); }
       was[i] = w.a[i].on;
     }
     if (w.pullsDone != pulls) {

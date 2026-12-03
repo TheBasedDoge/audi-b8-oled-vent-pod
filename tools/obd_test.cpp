@@ -100,6 +100,11 @@ int main() {
     expect(n == 1 && t[0].mid == 0x21 && t[0].tid == 0x84 && t[0].uas == 0x05 && t[0].val == 0x0100 && t[0].min == 0 && t[0].max == 0xE600, "catalyst bank 1: test 84, 0x0100 of 0x0000..0xE600");
     uint32_t m = 0; expect(parseMode06Mask("4600CC000001\r", 0x00, m) && m == 0xCC000001, "0600: monitors 01 02 05 06, and 20 for the next range");
     expect(parseMode06Mask("4620C0000C19\r", 0x20, m) && (m >> 31 & 1) && (m >> 30 & 1) && (m & 1), "0620: catalysts 21 22, and 40 next");
+    // misfires: 06A0 lists A1..A7 (general + cylinders 1-6), then 06A2 = cylinder 1: test 0B (10-drive average) and 0C (this drive)
+    expect(parseMode06Mask("46A0FE000000\r", 0xA0, m) && ((m >> 25) & 0x3F) == 0x3F, "06A0: misfire monitors for cylinders 1-6 (A2-A7)");
+    expect(parseMode06Mask("46A080000000\r", 0xA0, m) && ((m >> 25) & 0x3F) == 0, "06A0 with only A1: no per-cylinder counts");
+    n = parseMode06("01A\r0:46A20B240005\r1:0000FFFFA20C24\r2:00020000FFFF00\r\r", t, 4);
+    expect(n == 2 && t[0].mid == 0xA2 && t[0].tid == 0x0B && t[0].val == 5 && t[1].tid == 0x0C && t[1].val == 2, "06A2: cylinder 1, average 5, this drive 2 (three frames)");
     PidVal v[3]; int k = parseMode01("411553FF\r", v, 3);
     expect(k == 1 && v[0].pid == 0x15 && fabsf(value(v[0]) - 0.415f) < 0.001f, "rear O2 bank 1: 0x53 = 0.415 V");
     k = parseMode01("411553FF1953FF\r", v, 3);
