@@ -238,6 +238,8 @@ static void startFile() {
 // in one missing drive every few seconds while it's idle, newest first.
 static const char *IDX_NAME = "drives.idx";
 static const int IDX_MAX_LINES = 600;
+static const int IDX_CAP = 1000;                 // names read back from the index (PSRAM table)
+static const int SUM_LINE = 1024;
 #ifndef LOGX_FAKE_FS
 static String idxPath(const Store &s) { return String(s.mount) + "/" + IDX_NAME; }
 // every line of a store's index: cb(name, summary)
@@ -252,19 +254,26 @@ template <class F> static void forEachSum(const Store &s, F cb) {
 // summarize one log that isn't in the index yet; true if it did (so one file per call)
 static bool sumOne(Store &s) {
   if (!s.ok) return false;
-  std::vector<String> have; int lines = 0;
-  forEachSum(s, [&](const char *nm, const dsum::Sum &) { have.push_back(String(nm)); lines++; });
+  // PSRAM, allocated once: this runs every 5 s, and 1.1's list of Strings and 1 KB line buffer
+  // came out of the internal RAM the Wi-Fi needs
+  static char (*have)[24] = (char (*)[24])ps_malloc(24 * IDX_CAP);
+  static char *l = (char *)ps_malloc(SUM_LINE);
+  static bool full = false;
+  if (!have || !l || full) return false;
+  int lines = 0;
+  forEachSum(s, [&](const char *nm, const dsum::Sum &) { if (lines < IDX_CAP) strlcpy(have[lines], nm, 24); lines++; });
+  if (lines > IDX_CAP) { full = true; Serial.println(F("[log] drive summaries: index full, no more for now")); return false; }
   String pick; uint32_t pickK = 0;
   forEachLog(s, [&](const String &n, uint32_t k, uint32_t) {
     if (isRecording(s, n) || k <= pickK) return;
-    for (auto &h : have) if (h == n) return;
+    for (int i = 0; i < lines; i++) if (n == have[i]) return;
     pick = n; pickK = k;
   });
   if (!pickK) return false;
-  dsum::Acc a; static char l[1024];
+  dsum::Acc a;
   FILE *f = fopen((String(s.mount) + "/" + pick).c_str(), "r");
   if (!f) return false;
-  while (fgets(l, sizeof(l), f)) dsum::line(a, l);
+  while (fgets(l, SUM_LINE, f)) dsum::line(a, l);
   fclose(f);
   dsum::Sum x = dsum::finish(a);
   char out[160]; dsum::format(pick.c_str(), x, out, sizeof(out));
@@ -273,7 +282,7 @@ static bool sumOne(Store &s) {
     FILE *in = fopen(idxPath(s).c_str(), "r"), *o = fopen(tmp.c_str(), "w");
     if (in && o) {
       char nm[24]; dsum::Sum y;
-      while (fgets(l, sizeof(l), in)) if (dsum::parse(l, nm, sizeof(nm), y) && fileExists(s, String(nm))) fputs(l, o);
+      while (fgets(l, SUM_LINE, in)) if (dsum::parse(l, nm, sizeof(nm), y) && fileExists(s, String(nm))) fputs(l, o);
     }
     if (in) fclose(in);
     if (o) { fclose(o); remove(idxPath(s).c_str()); rename(tmp.c_str(), idxPath(s).c_str()); }

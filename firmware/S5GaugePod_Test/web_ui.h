@@ -15,6 +15,7 @@
 #include <ESPmDNS.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_heap_caps.h>
 #include "web_page.h"
 
 namespace web {
@@ -28,6 +29,7 @@ static volatile uint32_t reqClock = 0;               // unix time from the phone
 static volatile bool updating = false;
 static volatile int  updPct = -1;
 static bool up = false;
+static volatile bool failed = false;          // the access point or the server task didn't start
 
 static String jesc(const char *t);
 static String jnum(float v, int dec) { char b[24]; dtostrf(v, 0, dec, b); return String(b); }
@@ -242,15 +244,16 @@ static void hLogs() {
   }
   std::sort(list.begin(), list.end(), [](const E &a, const E &b) { return a.k > b.k; });
   // each drive's summary, if the log task has made it yet (drives.idx on each storage)
-  struct SumE { String n; const char *st; dsum::Sum x; };
-  std::vector<SumE> sums;
-  for (Store *st : {&card, &flash}) forEachSum(*st, [&](const char *nm, const dsum::Sum &x) { sums.push_back({String(nm), st->id, x}); });
+  struct SumE { char n[24]; const char *st; dsum::Sum x; };
+  std::vector<SumE> sums;                        // one block (in PSRAM once it's past 4 KB), no small allocations
+  for (Store *st : {&card, &flash}) forEachSum(*st, [&](const char *nm, const dsum::Sum &x) {
+    SumE e; strlcpy(e.n, nm, sizeof(e.n)); e.st = st->id; e.x = x; sums.push_back(e); });
   bool first = true;
   for (auto &e : list) {
     if (!first) s += ",";
     first = false;
     s += "{\"n\":\"" + e.n + "\",\"s\":" + String(e.size) + ",\"at\":\"" + e.st + "\",\"rec\":" + (e.rec ? "true" : "false") + ",\"t\":" + String(e.t);
-    for (auto &m : sums) if (m.n == e.n && !strcmp(m.st, e.st)) {
+    for (auto &m : sums) if (e.n == m.n && !strcmp(m.st, e.st)) {
       s += ",\"sum\":{\"secs\":" + String(m.x.secs) + ",\"mi\":" + String(m.x.miles, 1) + ",\"pulls\":" + String(m.x.pulls);
       s += ",\"peak\":" + String(m.x.peak, 1) + ",\"rpm\":" + String(m.x.maxRpm) + ",\"warn\":\"" + jesc(m.x.warn) + "\"}";
       break;
@@ -598,8 +601,12 @@ static void hHealthPost() {
 }
 
 // ---------------------------------------------------------------- maintenance minder (Service tab)
+// the web task's working copy of the list (PSRAM; internal RAM is kept for Wi-Fi)
+static svc::Book *webBook() { static svc::Book *b = psBook(); return b; }
 static void hSvcGet() {
-  static svc::Book c;                            // static: too big for the web task's stack
+  svc::Book *cp = webBook();
+  if (!cp) { server.send(503, "application/json", "{\"ok\":false,\"error\":\"Out of memory\"}"); return; }
+  svc::Book &c = *cp;
   svcSnapshot(c);
   uint32_t mi = odoMiNow(), today = todayDays();
   uint32_t at = obd::odoAt;
@@ -645,11 +652,13 @@ static void hSvcPost() {
   const uint32_t today = todayDays(), odo = odoMiNow();
   const long aDay = num("day", today), aOdo = num("odo", odo);
 
-  static svc::Book f;                              // the default list, for "reset" (static: 3.6 KB)
+  svc::Book *fp = webBook();                       // the default list, for "reset"
+  if (!fp) { server.send(503, "application/json", "{\"ok\":false,\"error\":\"Out of memory\"}"); return; }
+  svc::Book &f = *fp;
   if (d == "reset") svc::defaults(f);
   bool ok = true, items = false, hist = false;
   portENTER_CRITICAL(&svcMux);
-  svc::Book &b = gSvc;
+  svc::Book &b = *gSvc;
   const bool inRange = k >= 0 && k < b.n;
   if (d == "set" && inRange) {                     // edit a job: any field that's sent
     svc::Item &i = b.it[k];
@@ -722,8 +731,14 @@ static void task(void *) {
 
 static void begin() {
   if (!S.wifiOn) { Serial.println(F("[web] Wi-Fi off (setting)")); return; }
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(S.apSsid, S.apPass);
+  Serial.printf("[web] starting Wi-Fi: %u KB internal RAM free, largest block %u KB\n",
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+  bool apOk = false;
+  for (int tryN = 1; tryN <= 3 && !apOk; tryN++) {  // a failed start is retried (it has failed for lack of memory)
+    apOk = WiFi.mode(WIFI_AP) && WiFi.softAP(S.apSsid, S.apPass);
+    if (!apOk) { Serial.printf("[web] Wi-Fi access point didn't start (try %d of 3)\n", tryN); WiFi.mode(WIFI_OFF); delay(1500); }
+  }
+  if (!apOk) { failed = true; Serial.println(F("[web] Wi-Fi off: the access point wouldn't start")); return; }
   WiFi.setSleep(false);
   MDNS.begin("s5pod");
   server.on("/", HTTP_GET, hRoot);
@@ -755,9 +770,12 @@ static void begin() {
   server.onNotFound([] { server.send(404, "text/plain", "Not here. Open http://192.168.4.1/"); });
   server.begin();
   MDNS.addService("http", "tcp", 80);
+  if (xTaskCreatePinnedToCore(task, "web", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    failed = true; Serial.println(F("[web] no memory for the web server task: the page won't load")); return;
+  }
   up = true;
-  Serial.printf("[web] Wi-Fi \"%s\" up, open http://%s/ or http://s5pod.local/\n", S.apSsid, WiFi.softAPIP().toString().c_str());
-  xTaskCreatePinnedToCore(task, "web", 8192, nullptr, 1, nullptr, 0);
+  Serial.printf("[web] Wi-Fi \"%s\" up, open http://%s/ or http://s5pod.local/ (internal RAM now %u KB free)\n", S.apSsid,
+                WiFi.softAPIP().toString().c_str(), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 }
 
 }  // namespace web

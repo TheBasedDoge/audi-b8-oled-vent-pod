@@ -149,7 +149,10 @@ uint8_t           clockSrc = 0;                  // 0 not set, 1 RTC, 2 phone, 3
 // is right from the RTC or the phone (rounded to 15 min) and saved, so later the car alone can set it.
 int32_t           tzOff = INT32_MIN;             // car local - UTC, s (INT32_MIN = not learned yet)
 // Maintenance minder: the web page edits it (other core) under svcMux; the loop saves it when calm
-svc::Book         gSvc;
+// The list and every copy of it live in PSRAM: 1.1 kept five 3.6 KB copies in internal RAM, and the
+// Wi-Fi access point and the web server ran short of it (the page stopped loading).
+svc::Book        *gSvc = nullptr;
+static svc::Book *psBook() { void *p = ps_calloc(1, sizeof(svc::Book)); return (svc::Book *)p; }
 portMUX_TYPE      svcMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool     svcItemsDirty = false, svcHistDirty = false, svcSaveFail = false;
 uint32_t          gOdoMiSaved = 0;               // last odometer reading kept in flash (miles): the minder before OBD
@@ -165,7 +168,7 @@ static uint32_t todayDays() {
   long t = (long)time(nullptr) + (tzOff != INT32_MIN ? tzOff : 0);
   return t > 0 ? (uint32_t)(t / 86400) : 0;
 }
-static void svcSnapshot(svc::Book &out) { portENTER_CRITICAL(&svcMux); memcpy(&out, &gSvc, sizeof(out)); portEXIT_CRITICAL(&svcMux); }
+static void svcSnapshot(svc::Book &out) { portENTER_CRITICAL(&svcMux); memcpy(&out, gSvc, sizeof(out)); portEXIT_CRITICAL(&svcMux); }
 // health trends: pulls wait here until things are calm, then go to /ffat/health.bin
 static const char *HEALTH_PATH = "/ffat/health.bin", *HEALTH_TMP = "/ffat/health.tmp";
 health::Rec       healthPend[8];
@@ -1581,14 +1584,16 @@ void setup() {
   settingsLoad(prefs);
   {                                                // maintenance minder: the jobs, then the history
     const size_t itemsLen = offsetof(svc::Book, h);
-    bool ok = prefs.getBytesLength("svcI") == itemsLen && prefs.getBytes("svcI", &gSvc, itemsLen) == itemsLen;
-    gSvc.nh = 0;
+    gSvc = psBook();
+    if (!gSvc) halt("Maintenance list alloc failed");
+    bool ok = prefs.getBytesLength("svcI") == itemsLen && prefs.getBytes("svcI", gSvc, itemsLen) == itemsLen;
+    gSvc->nh = 0;
     if (ok) {
       size_t hl = prefs.getBytesLength("svcH");
-      if (hl && hl % sizeof(svc::Hist) == 0 && hl / sizeof(svc::Hist) <= (size_t)svc::MAX_HIST && prefs.getBytes("svcH", gSvc.h, hl) == hl)
-        gSvc.nh = (uint8_t)(hl / sizeof(svc::Hist));
+      if (hl && hl % sizeof(svc::Hist) == 0 && hl / sizeof(svc::Hist) <= (size_t)svc::MAX_HIST && prefs.getBytes("svcH", gSvc->h, hl) == hl)
+        gSvc->nh = (uint8_t)(hl / sizeof(svc::Hist));
     }
-    if (!ok || !svc::valid(gSvc)) { svc::defaults(gSvc); Serial.println(F("[svc] maintenance list: defaults")); }
+    if (!ok || !svc::valid(*gSvc)) { svc::defaults(*gSvc); Serial.println(F("[svc] maintenance list: defaults")); }
     gOdoMiSaved = prefs.getUInt("odoMi", 0);
   }
   gZero = prefs.getFloat(ZERO_KEY, ZERO_DEFAULT);
@@ -1727,7 +1732,7 @@ void setup() {
   if (!hasTouch) strlcat(splashLine, "TOUCH NOT ANSWERING  ", sizeof(splashLine));
   splashWarn = splashLine[0] != 0;
   if (!splashLine[0]) {                            // nothing wrong with the hardware: the next service, if it's close
-    bool due = svc::bootLine(gSvc, odoMiNow(), todayDays(), splashLine, sizeof(splashLine));
+    bool due = svc::bootLine(*gSvc, odoMiNow(), todayDays(), splashLine, sizeof(splashLine));
     splashWarn = due;                               // amber (and a longer splash) only when due
     if (splashLine[0]) Serial.printf("[svc] %s\n", splashLine);
   }
@@ -1999,13 +2004,14 @@ void loop() {
 
   // ---- maintenance minder: keep the odometer, save changes from the web page, remind at key-on
   {
+    static svc::Book *const tmp = psBook();          // the loop's copy, for saving and for the reminder
     uint32_t at = obd::odoAt;
     uint32_t mi = (at && now - at < 600000) ? svc::kmToMi(obd::odoKm) : 0;
     if (mi && (mi >= gOdoMiSaved + 10 || mi + 10 <= gOdoMiSaved) && flashCalm()) {   // every 10 miles
       gOdoMiSaved = mi; prefs.putUInt("odoMi", mi);
     }
-    if ((svcItemsDirty || svcHistDirty) && flashCalm()) {
-      static svc::Book c;                            // static: 3.6 KB
+    if (tmp && (svcItemsDirty || svcHistDirty) && flashCalm()) {
+      svc::Book &c = *tmp;
       bool items = svcItemsDirty, hist = svcHistDirty;
       svcItemsDirty = false; svcHistDirty = false;
       svcSnapshot(c);
@@ -2018,6 +2024,9 @@ void loop() {
       svcSaveFail = !ok;
       if (!ok) Serial.println(F("[svc] couldn't save the maintenance list (settings memory full?)"));
     }
+    // the Wi-Fi didn't start: say so once (the web page is the only way to reach the settings)
+    { static bool said = false;
+      if (!said && web::failed && readyAt && now > readyAt + 2000) { said = true; toast("WI-FI DID NOT START", 8000); } }
     // once per key-on, after the sweep and while standing still: what's due, as a toast
     static bool told = false;
     if (!told && readyAt && now > readyAt + 4000) {
@@ -2025,10 +2034,9 @@ void loop() {
       if (now > readyAt + 120000) told = true;       // two minutes in: not this drive
       else if (stopped && flashCalm() && alertOn < 0) {
         told = true;
-        static svc::Book c;
-        svcSnapshot(c);
         char line[48];
-        if (svc::bootLine(c, odoMiNow(), todayDays(), line, sizeof(line))) { toast(line, 8000); Serial.printf("[svc] %s\n", line); }
+        if (tmp) svcSnapshot(*tmp);
+        if (tmp && svc::bootLine(*tmp, odoMiNow(), todayDays(), line, sizeof(line))) { toast(line, 8000); Serial.printf("[svc] %s\n", line); }
       }
     }
   }

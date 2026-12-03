@@ -7,7 +7,7 @@
 
 // Firmware version: shown on the boot screen, in the serial log and on the web page's Settings tab
 // (Firmware update). Raise it with every build that goes into the car; ENGINEERING.md (Version history) lists what changed.
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.1.1"
 
 // The board in the Arduino IDE must be "ESP32S3 Dev Module" (Tools > Board > esp32), with
 // PSRAM: OPI PSRAM, Flash Size: 16MB, Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS),

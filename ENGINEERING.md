@@ -668,6 +668,12 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 
 ## Version history
 
+### 1.1.1 (2026-12-03)
+
+- **Fix: the web page didn't load on 1.1.** 1.1 kept five copies of the maintenance list (3.6 KB each) and the drive summaries' line buffer in internal RAM, about 19 KB, and the Wi-Fi access point and web server ran short of it. They now live in PSRAM; internal RAM use is back to 1.0's.
+- The Wi-Fi start is checked and retried up to three times. If it still fails, the pod shows *WI-FI DID NOT START* once, and the serial log says why and how much internal RAM was free.
+- *Rule kept from this:* anything over a few hundred bytes that doesn't need internal RAM (DMA or speed) goes in PSRAM. Wi-Fi, BLE and task stacks share what's left of internal RAM (about 50 KB free with everything running).
+
 ### 1.1 (2026-12-03)
 
 - **Maintenance minder:** Service tab, key-on line and message (see *Maintenance minder*); service markers on the Health charts.
