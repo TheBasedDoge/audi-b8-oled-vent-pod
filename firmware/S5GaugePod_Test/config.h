@@ -17,6 +17,15 @@
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
 #error "Wrong board selected: pick Tools > Board > esp32 > ESP32S3 Dev Module (PSRAM: OPI PSRAM, Flash Size: 16MB, Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS), USB CDC On Boot: Enabled)"
 #endif
+// The partition scheme decides where the health history and the second firmware slot live: a
+// different one would be written over the pod's on upload (the history lost, Wi-Fi updates broken).
+#if defined(ARDUINO_ARCH_ESP32) && !defined(ARDUINO_PARTITION_app3M_fat9M_16MB)
+#error "Wrong Partition Scheme: pick Tools > Partition Scheme > 16M Flash (3MB APP/9.9MB FATFS). Don't upload with another one: it would erase the pod's health history."
+#endif
+// The serial log is the USB port's own serial (setTxTimeoutMs needs it)
+#if defined(ARDUINO_ARCH_ESP32) && defined(ARDUINO_USB_CDC_ON_BOOT) && !ARDUINO_USB_CDC_ON_BOOT
+#error "USB CDC On Boot is Disabled: set Tools > USB CDC On Boot > Enabled"
+#endif
 
 // ---------------- Display (fixed by the board) ------------------------
 #define PIN_LCD_CS     9
