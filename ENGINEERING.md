@@ -384,7 +384,7 @@ If the AWE sender isn't giving a reading (unplugged, a broken wire, out of range
 
 ### Peak telltales
 
-The red telltale on the Boost and Engine dials (and the peak tick on Overview's boost arc) follows the needle up and stays at the peak while you're still in the pull (within 2 psi / 400 rpm of it). Once the needle has dropped away for 8 s (*Telltale falls back after* in Settings, `PEAK_HOLD_S`), it sweeps back down to the needle and disappears, ready for the next pull. 0 keeps it until you reset it. Holding 1 s still resets everything, and the System page's PEAK BOOST and MAX RPM keep the whole drive.
+The red telltale on the Boost and Engine dials (and the peak tick on Overview's boost arc) follows the needle up and stays at the peak while you're still in the pull (within 2 psi / 400 rpm of it). Once the needle has dropped away for 8 s (*Telltale falls back after* in Settings, `PEAK_HOLD_S`), it sweeps back down until it meets the white needle (through zero and into vacuum if that's where the needle is) and disappears there, ready for the next pull. The boost telltale only comes out once boost has passed 0.2 psi, so throttle blips in vacuum don't leave one behind. Once the sweep starts it carries on into the needle without a second hold (before 1.1.2 it vanished at zero on Boost, and could stop short and wait another 8 s). 0 keeps it until you reset it. Holding 1 s still resets everything, and the System page's PEAK BOOST and MAX RPM keep the whole drive.
 
 ### Finding an unpublished identifier (drive select mode)
 
@@ -489,7 +489,7 @@ The pod loses power with the ignition, so it never sees a drive finish. Instead,
 
 ### Warm-up cue
 
-Until the oil reaches 170 °F (`WARM_OIL_F`, measured as shown, so after the oil offset), a **blue ring round the edge** of every page shows it (except the Last Pull page, which has its own result ring): easy to see from the seat, where the old small blue text wasn't. The oil temperature itself is on Overview, and the web page's Live tab says NOT WARM too. When the oil gets there, a toast says OIL WARM - READY. It goes back to "not warm" only if the oil falls 25 °F below that (a cold start), so it doesn't flicker. The ring is part of each page's cached background rather than drawn every frame (drawn on top, it touched every row of the screen and made each frame redraw the whole screen, which dropped the frame rate badly), so the backgrounds are redrawn once when it comes on and once when it goes (a 40–100 ms pause each time; the change has to hold for 3 s, so a dropped oil reading doesn't flap it).
+Until the oil reaches 170 °F (`WARM_OIL_F`, measured as shown, so after the oil offset), a **ring round the edge** of every page shows it, its colour stepping from blue (cold) through cyan to green (nearly warm) over the last 80 °F, in 6 steps (except the Last Pull page, which has its own result ring): easy to see from the seat, where the old small blue text wasn't. The oil temperature itself is on Overview, and the web page's Live tab says NOT WARM too. When the oil gets there, a toast says OIL WARM - READY. It goes back to "not warm" only if the oil falls 25 °F below that (a cold start), so it doesn't flicker. The ring is part of each page's cached background rather than drawn every frame (drawn on top, it touched every row of the screen and made each frame redraw the whole screen, which dropped the frame rate badly), so the backgrounds are redrawn when it comes on, at each colour step and when it goes, 8 times on a cold start (a 40–100 ms pause each time; a change has to hold for 3 s, and a step changes only 2 °F past its edge, so a dropped or wavering oil reading doesn't flap it).
 
 ### Performance timers
 
@@ -667,6 +667,11 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 11 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.1.2 (2026-12-04)
+
+- **Boost telltale** sweeps all the way into the white needle, into vacuum if that's where it is, instead of vanishing at zero. Neither telltale stops part-way down for a second hold any more.
+- **Warm-up ring** changes colour as the oil warms: blue, then cyan, then green just before it's warm (see *Warm-up cue*).
 
 ### 1.1.1 (2026-12-03)
 

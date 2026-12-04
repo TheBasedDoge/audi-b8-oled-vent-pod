@@ -8,7 +8,7 @@ A round 1.43″ AMOLED gauge for the driver's air vent of the B8 / B8.5 Audi S4 
 
 It started as a replacement for the dial of an AWE Tuning vent boost gauge and kept everything else from that kit: the boost tap, hose, fume filter, sender and both wiring harnesses. Nothing new runs through the dash.
 
-**Status:** firmware 1.1.1, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
+**Status:** firmware 1.1.2, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
 
 | Before: the AWE gauge it replaces | At night |
 |---|---|
@@ -48,7 +48,7 @@ The screens are drawn by one piece of C++ (`gauge_render.h`). The same file comp
 - **Logging.** One CSV per drive at 10 samples a second, about 4 MB an hour, with 56 columns, and a one-line summary of each drive (time, miles, pulls, peak boost, warnings) on the Logs tab. Logs go to a microSD card if fitted, otherwise to the 9.9 MB internal flash, and are written so they never stutter the display on boost.
 - **Phone page.** The pod runs its own Wi-Fi network; browse to `192.168.4.1`. Tabs: Live, Runs, Health, Service, Logs (view a chart, download, delete), Settings, and OBD (polling statistics, a read-only console while moving, and a module / identifier finder).
 - **Firmware updates over Wi-Fi.** Updates install from the phone. A new build runs on trial and the pod rolls back by itself if it doesn't run for 30 s.
-- **Built for the car.** Brightness follows the dash dimmer, with an instant day / night switch on the headlights. The image drifts a pixel at a time against AMOLED burn-in. A blue warm-up ring shows until the oil reaches about 170 °F. Flash writes wait until you're off the throttle.
+- **Built for the car.** Brightness follows the dash dimmer, with an instant day / night switch on the headlights. The image drifts a pixel at a time against AMOLED burn-in. A warm-up ring shows until the oil reaches about 170 °F, blue when cold and turning green as it gets close. Flash writes wait until you're off the throttle.
 
 <p align="center">
   <img src="docs/images/web-live.png" alt="Phone page, Live tab: boost, RPM, temperatures, fuel and heat readings" width="270">

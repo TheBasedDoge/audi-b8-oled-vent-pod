@@ -1203,22 +1203,32 @@ static void renderFrame(uint32_t now) {
 
   // Peak telltales on the dials: they follow the needle up, stay at the peak for S.peakHoldS
   // seconds after the needle drops well away from it (2 psi / 400 rpm: the end of the pull),
-  // then sweep back down to the needle.
+  // then sweep back down into the white needle, through zero into vacuum if that's where it is.
+  // The boost telltale shows once boost has passed 0.2 psi, and goes when it meets the needle
+  // (before 1.1.2 it vanished at zero, short of a needle sitting in vacuum).
   // 0 = held until the peak is reset. The System page's PEAK BOOST / MAX RPM keep the whole session.
   {
     static float tB = -99, tR = 0;
     static uint32_t tBAt = 0, tRAt = 0, lastAt = 0, gen = 0;
+    static bool tBOn = false;                     // the boost telltale is out (boost passed 0.2 psi)
+    static bool bFall = false, rFall = false;     // sweeping back: carry on into the needle without a second hold
     float dt = lastAt ? min(0.2f, (now - lastAt) / 1000.0f) : 0; lastAt = now;
-    if (gen != peakGen) { gen = peakGen; tB = d.boost; tR = d.rpm; }
+    if (gen != peakGen) { gen = peakGen; tB = d.boost; tR = d.rpm; tBOn = bFall = rFall = false; }
     uint32_t hold = (uint32_t)(S.peakHoldS * 1000);
-    if (d.boost >= tB) tB = d.boost;
-    if (d.boost >= tB - 2.0f) tBAt = now;                                        // still in the pull: keep holding
-    else if (hold && now - tBAt > hold) tB = max(d.boost, tB - 30.0f * dt);       // about 1 s back from 30 psi
+    if (d.boost >= tB) { tB = d.boost; bFall = false; }
+    if (bFall || (hold && d.boost < tB - 2.0f && now - tBAt > hold)) {
+      bFall = true; tB = max(d.boost, tB - 30.0f * dt);                          // about 1 s back from 30 psi
+      if (tB <= d.boost + 0.1f) bFall = false;
+    } else if (d.boost >= tB - 2.0f) tBAt = now;                                 // still in the pull: keep holding
+    if (tB > 0.2f) tBOn = true;
+    else if (tB <= d.boost + 0.1f) tBOn = false;                                   // back in the white needle
     float r = d.obd ? d.rpm : 0;
-    if (r >= tR) tR = r;
-    if (r >= tR - 400) tRAt = now;
-    else if (hold && now - tRAt > hold) tR = max(r, tR - 7000.0f * dt);
-    d.peakNeedle = tB; d.rpmNeedle = tR;
+    if (r >= tR) { tR = r; rFall = false; }
+    if (rFall || (hold && r < tR - 400 && now - tRAt > hold)) {
+      rFall = true; tR = max(r, tR - 7000.0f * dt);
+      if (tR <= r + 20) rFall = false;
+    } else if (r >= tR - 400) tRAt = now;
+    d.peakNeedle = tBOn ? tB : d.boost; d.rpmNeedle = tR;               // at the needle = not drawn
   }
 
   // key-on needle sweep
@@ -1924,13 +1934,25 @@ void loop() {
   if (web::reqFaces)  { web::reqFaces = false; esp_task_wdt_reset(); buildFaces(); esp_task_wdt_reset(); needFull = true; }
   {                                              // warm-up ring: part of the backgrounds, so they're redrawn when it
     static uint32_t ringSince = 0;               // comes or goes (held 3 s first, so a dropped oil reading doesn't flap it)
-    bool want = !isDemo() && gr::has(gColdOilF);
+    // its colour steps from blue to green over the last WARM_SPAN_F before warm; a step changes only
+    // 2 F past its edge, so a reading on the line doesn't flick it back and forth
+    static constexpr float WARM_SPAN_F = 80;
+    auto stepAt = [](float f) {
+      float x = (f - (WARM_OIL_F - WARM_SPAN_F)) / WARM_SPAN_F * gr::COLD_STEPS;
+      return x < 0 ? 1 : x >= gr::COLD_STEPS ? gr::COLD_STEPS : 1 + (int)x;
+    };
+    int want = gr::coldRing;
+    if (isDemo() || !gr::has(gColdOilF)) want = 0;
+    else if (!want) want = stepAt(gColdOilF);
+    else if (stepAt(gColdOilF - 2) > want) want = stepAt(gColdOilF - 2);
+    else if (stepAt(gColdOilF + 2) < want) want = stepAt(gColdOilF + 2);
+    static int pend = 0;
     if (want == gr::coldRing) ringSince = 0;
-    else if (!ringSince) ringSince = now;
+    else if (!ringSince || want != pend) { ringSince = now; pend = want; }
     else if (now - ringSince >= 3000) {
       gr::coldRing = want; ringSince = 0;
       buildFaces(); needFull = true;
-      Serial.printf("[warm] ring %s: backgrounds redrawn as they're shown\n", want ? "on" : "off");
+      Serial.printf("[warm] ring step %d of %d (oil %.0f F): backgrounds redrawn as they're shown\n", want, gr::COLD_STEPS, gColdOilF);
     }
   }
   // ---- firmware update in progress (web task): close the log first, show the progress

@@ -585,7 +585,6 @@ static const Col kDim    = {138, 143, 150}, kRed = {242, 22, 62};
 static Col kFaint = {23, 25, 28};          // empty tracks; a touch lighter on the black night face
 static const Col kAmber  = {255, 176, 32},  kGreen = {60, 207, 122}, kBlack = {0, 0, 0};
 static const Col kLabel  = {212, 215, 219}, kUnit  = {143, 148, 155}, kCharge = {43, 90, 61};
-static const Col kCold   = {96, 170, 255};          // warm-up cue
 static const Col kTarget = {60, 207, 122};          // the ECU's requested boost
 
 // ---------------------------------------------------------------- theme
@@ -864,8 +863,8 @@ static void boostDynamic(const Cfg &k, const Data &d) {
     Pt p[3] = {polar(ta, 212), polar(ta - 2.6f, 228), polar(ta + 2.6f, 228)};
     poly(p, 3, kTarget);
   }
-  float pn = has(d.peakNeedle) ? d.peakNeedle : d.peak;
-  if (k.telltale && pn > 0.2f && pn > d.boost + 0.1f) needle(psiDeg(k, pn), 200, 0, 1.6f, kRed, true);
+  float pn = has(d.peakNeedle) ? d.peakNeedle : d.peak;      // pod: shown after a pull until it meets the needle
+  if (k.telltale && (has(d.peakNeedle) || pn > 0.2f) && pn > d.boost + 0.1f) needle(psiDeg(k, pn), 200, 0, 1.6f, kRed, true);
   needle(psiDeg(k, d.boost), 206, 36, 5.2f, kWhite, false);
   hub(26);
 }
@@ -1125,7 +1124,7 @@ static void overviewDynamic(const Cfg &k, const Data &d) {
     poly(p, 3, kTarget);
   }
   { float pn = has(d.peakNeedle) ? d.peakNeedle : d.peak;
-    if (k.telltale && pn > 0.2f && pn > d.boost + 0.1f) tick(ovBoostDeg(k, pn), O_R0 - 6, 218, 3.0f, kRed); }
+    if (k.telltale && (has(d.peakNeedle) || pn > 0.2f) && pn > d.boost + 0.1f) tick(ovBoostDeg(k, pn), O_R0 - 6, 218, 3.0f, kRed); }
   bool banner = d.alertText && *d.alertText && d.alertBig <= 0.01f;    // the warning banner sits over the top: move down
   text(L70, boostStr(s, d.boostText), C, banner ? C - 108 : C - 132, d.boostText >= k.redPsi ? kRed : kWhite);
   statusAt(d, C, C - 92, 1.0f);
@@ -1495,8 +1494,18 @@ static void pullDynamic(const Cfg &k, const Data &d) {
 // Not warm yet: a calm blue ring round the edge, part of the cached background (not on the Last
 // Pull page, which has its own halo). Drawn every frame it would touch every row of the screen and
 // make each frame restore and compare all of it; in the background it costs nothing per frame.
-// The caller sets coldRing and redraws the backgrounds when it changes (twice a drive).
-static bool coldRing = false;
+// The caller sets coldRing and redraws the backgrounds when it changes: 0 = off, 1 (cold) to
+// COLD_STEPS (nearly warm). The colour runs blue, cyan, green as the oil comes up, in a few steps
+// so the backgrounds are redrawn only a handful of times a drive.
+static const int COLD_STEPS = 6;
+static int coldRing = 0;
+static Col coldCol(int step) {
+  static const Col stops[3] = {{96, 170, 255}, {40, 205, 225}, {60, 207, 122}};   // blue, cyan, green
+  float f = clampf((step - 1) / (float)(COLD_STEPS - 1), 0, 1) * 2;
+  int i = f >= 1 ? 1 : 0; float t = f - i;
+  const Col &a = stops[i], &b = stops[i + 1];
+  return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
 static void renderStatic(int page, const Cfg &k) {
   switch (page) {
     case P_BOOST:  boostStatic(k);  break;
@@ -1511,7 +1520,8 @@ static void renderStatic(int page, const Cfg &k) {
     case P_PULL:   pullStatic(k);   break;
     default:       systemStatic(k); break;
   }
-  if (coldRing && page != P_PULL && page != P_PERF) { arc(226, 233, 0, 360, kCold, 0.9f); arc(219, 226, 0, 360, kCold, 0.3f); }   // Perf: OIL COLD says it
+  if (coldRing > 0 && page != P_PULL && page != P_PERF) {                              // Perf: OIL COLD says it
+    Col c = coldCol(coldRing); arc(226, 233, 0, 360, c, 0.9f); arc(219, 226, 0, 360, c, 0.3f); }
 }
 // Moving parts, drawn over a copy of the static layer
 static void renderDynamic(int page, const Cfg &k, const Data &d, float nowMs) {
