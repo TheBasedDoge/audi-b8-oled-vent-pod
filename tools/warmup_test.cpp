@@ -96,6 +96,14 @@ int main() {
     AutoPage e;
     expect(e.step(true, 60, 170, true, false, false) == NONE_ACT, "already on Warm-up (your page): nothing to do");
     expect(e.step(true, 175, 170, true, false, false) == NONE_ACT, "and it stays there once warm");
+    AutoPage g;
+    expect(g.step(true, NONE, 170, false, false, false) == NONE_ACT, "adapter still connecting: waits (no time limit)");
+    expect(g.step(true, NONE, 170, false, false, false) == NONE_ACT, "still waiting");
+    expect(g.step(true, 55, 170, false, false, false) == GO_WARM, "first oil reading, however late: to Warm-up");
+    AutoPage h;
+    h.step(true, NONE, 170, false, false, false);
+    expect(h.step(true, NONE, 170, false, false, true) == NONE_ACT, "you change page while it waits");
+    expect(h.step(true, 55, 170, false, false, true) == NONE_ACT, "then cold oil arrives: stays where you put it");
     AutoPage f;
     f.step(true, 60, 170, false, false, false);
     expect(f.step(false, 90, 170, true, true, false) == GO_BACK, "switched off while showing it: back to your page");

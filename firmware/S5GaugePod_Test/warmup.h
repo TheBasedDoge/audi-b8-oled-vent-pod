@@ -61,8 +61,10 @@ struct Tracker {
 
 // ---------------------------------------------------------------- the page
 // At power-on, if the first oil reading is below its warm mark, show the Warm-up page; once the oil is
-// warm, go back to the page you were on. Moving to another page yourself in between cancels the way
-// back (the pod leaves you where you went). Only on the first reading: oil that cools later (a long
+// warm, go back to the page you were on. It waits for that first reading however long the adapter
+// takes to connect (the oil is read within a few seconds of it answering); changing page yourself
+// while it waits means you've picked what to look at, so it doesn't move. Moving to another page
+// yourself while it shows Warm-up cancels the way back (the pod leaves you where you went). Only on the first reading: oil that cools later (a long
 // stop) doesn't bring it back. If a warning or the Last Pull page is up when the oil gets warm, the
 // way back waits until the pod has returned to the Warm-up page.
 enum Act { NONE_ACT = 0, GO_WARM, GO_BACK };
@@ -70,6 +72,7 @@ struct AutoPage {
   uint8_t st = 0;                                     // 0 waiting for the first oil reading, 1 on it, 2 finished
   Act step(bool enabled, float oil, float mark, bool onWarmPage, bool autoPaged, bool userMoved) {
     if (st == 0) {
+      if (userMoved) { st = 2; return NONE_ACT; }     // you chose a page before the car answered
       if (!has(oil)) return NONE_ACT;
       if (!enabled || oil >= mark || onWarmPage) { st = 2; return NONE_ACT; }
       st = 1; return GO_WARM;

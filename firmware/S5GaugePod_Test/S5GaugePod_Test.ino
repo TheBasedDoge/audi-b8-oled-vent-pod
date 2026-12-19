@@ -124,7 +124,7 @@ float             gColdOilF = gr::NOV;         // oil temp while it's still warm
 wu::Tracker       gWarm;                       // Warm-up page: time / miles since the engine started, oil estimate, all warm
 wu::AutoPage      gWarmAuto;                   // to the Warm-up page on a cold start, and back once the oil is warm
 int               userPage = 0;                // the page you chose last (where the pod comes back to)
-bool              gWarmUserMoved = false;      // you changed page yourself since the pod went to Warm-up
+bool              gWarmUserMoved = false;      // you changed page yourself (since power-on, or since the pod went to Warm-up)
 static float      warmMarks[5];                // oil, coolant, clutch oil, gearbox oil, diff (from the settings)
 static void warmMarksLoad() {
   warmMarks[0] = S.warmOilF; warmMarks[1] = S.warmCltF; warmMarks[2] = S.warmClutchF; warmMarks[3] = S.warmGbxF; warmMarks[4] = S.warmDiffF;
