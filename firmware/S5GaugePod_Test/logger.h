@@ -429,8 +429,11 @@ static void sample(bool engineOn, bool boosting, const char *line) {
     if (!engineOn || held || closeReq || openReq) return;
     active = true; openReq = true;
   }
+  // A stream buffer takes as much as fits, so a part row would be stored and the next row glued
+  // onto it: a row goes in whole or not at all. Only this task writes to it, so the space can't
+  // shrink between the check and the send (the log task only frees space).
   size_t L = strlen(line);
-  if (xStreamBufferSend(sb, line, L, 0) != L) dropped = dropped + 1;
+  if (xStreamBufferSpacesAvailable(sb) < L || xStreamBufferSend(sb, line, L, 0) != L) dropped = dropped + 1;
 }
 
 // Where new logs go right now (for the web page)

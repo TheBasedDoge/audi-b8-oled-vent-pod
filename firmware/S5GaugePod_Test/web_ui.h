@@ -193,7 +193,10 @@ static void hSettingsPost() {
 static void hCmd() {
   String d = server.arg("do");
   if (d == "peak") reqPeak = true;
-  else if (d == "rezero") reqRezero = true;
+  else if (d == "rezero") {                      // said here too, so the page can tell you
+    if (rezeroBlocked()) { server.send(409, "application/json", "{\"ok\":false,\"error\":\"The engine is running. Switch it off (ignition on) to re-zero.\"}"); return; }
+    reqRezero = true;
+  }
   else if (d == "page") reqPage = server.arg("n").toInt() < 0 ? -1 : 1;
   else if (d == "logstop") reqLogStop = true;
   else if (d == "forget") { obd::savedAddr[0] = 0; prefs.remove("obdaddr2"); if (obd::client) obd::client->disconnect(); }
@@ -394,7 +397,8 @@ static void hUpdateChunk() {
   if (u.status == UPLOAD_FILE_START) {
     updErr = ""; updDone = 0; updPct = 0;
     updSize = (size_t)server.header("X-Size").toInt();
-    if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) updErr = "The car is moving. Update when it's parked.";
+    const char *notParked = guard::parkedError(guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], obd::state == obd::S_RUN), "Update");
+    if (notParked) updErr = notParked;
     else if (!Update.begin(updSize ? updSize : UPDATE_SIZE_UNKNOWN, U_FLASH)) updErr = String("Not enough room: ") + Update.errorString();
     else { updating = true; Serial.printf("[ota] receiving %s (%u bytes)\n", u.filename.c_str(), (unsigned)updSize); }
   } else if (u.status == UPLOAD_FILE_WRITE) {
@@ -505,7 +509,10 @@ static void hScanPost() {
   String d = server.arg("do");
   auto hexArg = [](const char *k, uint16_t def) { if (!server.hasArg(k)) return def; long v = strtol(server.arg(k).c_str(), nullptr, 16); return (v >= 0 && v <= 0xFFFF) ? (uint16_t)v : def; };
   // a scan pauses every reading (and so every warning) for minutes: not while driving
-  if ((d == "discover" || d == "snap" || d == "modules") && fresh(F_KMH, 3000) && val[F_KMH] > 3) { sendJson("{\"ok\":false,\"error\":\"Only while the car is stopped: a scan pauses every reading and warning.\"}"); return; }
+  if (d == "discover" || d == "snap" || d == "modules") {
+    const char *notParked = guard::parkedError(guard::parked(fresh(F_KMH, 3000), val[F_KMH], state == S_RUN), "Scan");
+    if (notParked) { sendJson(String("{\"ok\":false,\"error\":\"") + notParked + " A scan pauses every reading and warning.\"}"); return; }
+  }
   if (state != S_RUN && (d == "discover" || d == "snap" || d == "modules")) { sendJson("{\"ok\":false,\"error\":\"the car isn't answering (ignition on, OBD connected?)\"}"); return; }
   strlcpy(scanReqLabel, server.arg("label").c_str(), sizeof(scanReqLabel));
   if (d == "discover") {

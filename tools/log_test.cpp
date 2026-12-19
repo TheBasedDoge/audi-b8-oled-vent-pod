@@ -153,6 +153,33 @@ int main() {
   expect(logx::open && cur8 == logx::curName && logx::lastErr[0] == 0, "the log carries on, no error");
   expect(FFat.totalBytes() - FFat.usedBytes() >= 600000, "room kept free");
 
+  printf("9. the log task stalls (a slow card): rows that don't fit are dropped whole, never cut\n");
+  for (int i = 0; i < 170; i++) tick(false, false);           // close the last drive
+  for (int i = 0; i < 30; i++) tick(true, false);             // a new one
+  uint32_t d9 = logx::dropped;
+  for (int i = 0; i < 1500; i++) {                            // 150 s of rows, nothing written out
+    char line[200];
+    snprintf(line, sizeof(line), "%u,%.2f,0.00,1.234,3000,45,95,190,210,13.9,12.5,180.0,101,88,0,0.12,-0.30,%.1f\n",
+             seq++, -9.0, 185.0 + (i % 7) * 1111.1);         // lengths vary, so the buffer runs out part-way into a row
+    logx::sample(true, false, line);
+    fakeNow += 100;
+  }
+  for (int i = 0; i < 100; i++) tick(true, false);            // the task catches up
+  for (int i = 0; i < 170; i++) tick(false, false);
+  int bad = 0, rows = 0; long lastSeq = -1; bool ordered = true;
+  { std::string b = body(newest(disk)); size_t a = 0;
+    while (a < b.size()) {
+      size_t e = b.find('\n', a); if (e == std::string::npos) { bad++; break; }
+      std::string r = b.substr(a, e - a); a = e + 1; rows++;
+      int commas = 0; for (char c : r) commas += c == ',';
+      if (commas != 17) bad++;
+      long q = atol(r.c_str()); if (q <= lastSeq) ordered = false; lastSeq = q;
+    } }
+  expect(logx::dropped > d9, "rows were dropped while the buffer was full");
+  expect(bad == 0 && rows > 0, "every row in the file is whole (18 fields)");
+  expect(ordered, "and in order");
+  printf("     %d rows kept, %u dropped\n", rows, (unsigned)(logx::dropped - d9));
+
   printf(fails ? "%d FAILED\n" : "all logger tests passed\n", fails);
   return fails != 0;
 }

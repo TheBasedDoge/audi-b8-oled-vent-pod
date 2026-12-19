@@ -52,6 +52,7 @@
 #include "perf.h"             // 0-60, 60-130, 1/4 mile
 #include "health.h"           // one record per pull, for the Health tab
 #include "service.h"          // maintenance minder (Service tab)
+#include "guards.h"           // when a re-zero, update or scan may go ahead; trim limits
 #include <stddef.h>
 #include <sys/time.h>
 
@@ -745,10 +746,14 @@ static float zeroExpect() {
 #endif
 }
 // A re-zero: with the engine known to be stopped and the barometer known, it may accept a lower
-// reading (altitude) that agrees with the barometer.
-static void requestRezero() {
+// reading (altitude) that agrees with the barometer. Refused (false) while the ECU says the engine
+// is running; with no RPM from the ECU it goes ahead on the voltage and steadiness checks alone.
+static bool rezeroBlocked() { return guard::engineRunning(obd::fresh(obd::F_RPM, 1500), obd::val[obd::F_RPM]); }
+static bool requestRezero() {
+  if (rezeroBlocked()) { Serial.println(F("[zero] re-zero refused: the engine is running")); return false; }
   float e = engineStopped() ? zeroExpect() : gr::NOV;
   gZeroExpect = e; gZeroWide = gr::has(e); gReqRezero = true;
+  return true;
 }
 
 static void toast(const char *msg, uint32_t ms = 1200) {
@@ -1616,7 +1621,7 @@ void setup() {
   }
   Serial.printf("[cfg] sensor: %s, saved zero %.3f %s\n", SENSOR_NAME, (float)gZero, ZERO_UNIT);
   gPsiTrim = prefs.getFloat("psitrim", 0);
-  if (!(gPsiTrim > -1.5f && gPsiTrim < 1.5f)) gPsiTrim = 0;
+  if (!guard::trimValid(gPsiTrim)) gPsiTrim = 0;            // same limits as learning, ends included
   Serial.printf("[cal] sender trim against the ECU: %+.2f psi (%s)\n", (float)gPsiTrim, S.obdTrim ? "on" : "off");
 
   // --- Display first, so nothing on the I2C bus can leave the screen dark
@@ -1827,7 +1832,7 @@ void loop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == 'p') { resetPeak(); Serial.println(F("[cmd] peak reset")); }
-    else if (c == 'z') { requestRezero(); Serial.println(F("[cmd] re-zero")); }
+    else if (c == 'z') { if (requestRezero()) Serial.println(F("[cmd] re-zero")); }
     else if (c == 'd') { if (hasADS) { gDemo = !gDemo; Serial.printf("[cmd] demo %s\n", gDemo ? "ON" : "OFF"); } }
     else if (c == 's') i2cScan();
     else if (c >= '1' && c <= '0' + gr::P_COUNT) setPage(c - '1');
@@ -1846,7 +1851,7 @@ void loop() {
   TouchEv ev;
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
     if (ev.type == 2 && page == gr::P_GFORCE) { gReqGLevel = true; toast("LEVELLING - HOLD STILL"); Serial.println(F("[touch] long press -> G-meter re-level")); }
-    else if (ev.type == 2) { requestRezero(); toast("RE-ZERO"); Serial.println(F("[touch] long press -> re-zero")); }
+    else if (ev.type == 2) { toast(requestRezero() ? "RE-ZERO" : "STOP ENGINE TO ZERO", 2500); Serial.println(F("[touch] long press -> re-zero")); }
     else if (ev.type == 3 || ev.type == 4) { setPage(page + (ev.type == 3 ? 1 : -1)); Serial.printf("[touch] swipe -> page %d\n", page); }
     else if ((ev.type == 1 || ev.type == 5) && alertOn >= 0) {   // a tap with a warning showing: dismiss it, go back
       alertAck[alertOn] = true; alertAckSev[alertOn] = gWatch.a[alertOn].sev;
@@ -1875,7 +1880,7 @@ void loop() {
   STAGE(3);
   // ---- requests from the web UI (it runs on another core)
   if (web::reqPeak)   { web::reqPeak = false; resetPeak(); }
-  if (web::reqRezero) { web::reqRezero = false; requestRezero(); toast("RE-ZERO"); }
+  if (web::reqRezero) { web::reqRezero = false; toast(requestRezero() ? "RE-ZERO" : "STOP ENGINE TO ZERO", 2500); }
   // The key-on zero was refused (too low: altitude, or the engine was already turning) and the saved one
   // is in use. Once the ECU has said "engine stopped" for 3 s (manifold back at atmosphere), a steady
   // reading is the atmosphere whatever the altitude: take it then, once.
@@ -1987,7 +1992,7 @@ void loop() {
       if (idle && steady) {
         float err = gPsiText - (m - val[F_BARO]) * 0.145038f;
         if (fabsf(err) < 2.5f) {
-          gPsiTrim = fminf(1.5f, fmaxf(-1.5f, gPsiTrim + 0.05f * gap * err));   // 0.02 a reading at 2.5 a second
+          gPsiTrim = guard::clampTrim(gPsiTrim + 0.05f * gap * err);   // 0.02 a reading at 2.5 a second
           gTrimN = gTrimN + 1;
           if (fabsf(gPsiTrim - savedTrim) > 0.03f && (now - lastSave > 300000 || gTrimN == 100)) {
             lastSave = now; savedTrim = gPsiTrim; prefs.putFloat("psitrim", gPsiTrim);

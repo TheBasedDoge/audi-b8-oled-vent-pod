@@ -646,7 +646,7 @@ section[hidden] { display: none; }
   $("b-peak").onclick = () => post("/api/cmd", { do: "peak" }).then(() => toast("Peak reset"));
   $("b-prev").onclick = () => post("/api/cmd", { do: "page", n: -1 });
   $("b-next").onclick = () => post("/api/cmd", { do: "page", n: 1 });
-  $("b-zero").onclick = () => { if (confirm("Re-zero the boost sensor? Only do this with the engine off.")) post("/api/cmd", { do: "rezero" }).then(() => toast("Re-zeroing")); };
+  $("b-zero").onclick = () => { if (confirm("Re-zero the boost sensor? Only do this with the engine off.")) post("/api/cmd", { do: "rezero" }).then(r => toast(r.ok ? "Re-zeroing" : (r.error || "Not re-zeroed"))); };
 
   // ---------------------------------------------------------- G-meter
   function gText(g) {
