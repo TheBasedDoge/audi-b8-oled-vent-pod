@@ -8,7 +8,7 @@ A round 1.43″ AMOLED gauge for the driver's air vent of the B8 / B8.5 Audi S4 
 
 It started as a replacement for the dial of an AWE Tuning vent boost gauge and kept everything else from that kit: the boost tap, hose, fume filter, sender and both wiring harnesses. Nothing new runs through the dash.
 
-**Status:** firmware 1.1.3, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
+**Status:** firmware 1.2, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
 
 | Before: the AWE gauge it replaces | At night |
 |---|---|
@@ -27,6 +27,7 @@ Swipe to change screens, tap to dismiss a warning, hold 1 s to reset peaks, hold
 | **Boost** | Analog-style dial, −30 inHg to 30 psi, with peak telltale, red zone, and a green arrow for the boost the ECU is asking for |
 | **Overview** | Boost and RPM arcs, intake, oil, coolant and clutch oil temperatures, gear and D / S / M |
 | **Temps** | Intake and coolant with arcs, plus clutch oil, gearbox and sport differential |
+| **Warm-up** | Oil, coolant, clutch oil, gearbox oil and diff against their warm marks, and when the oil will be warm. Opens on its own on a cold start |
 | **Engine** | Tachometer with a shift light, the pedal position and the gear |
 | **System** | Battery, peak boost, timing, hottest intake; tap any small item to make it the big one |
 | **G-force** | Friction circle with a trail and the peak in each direction |

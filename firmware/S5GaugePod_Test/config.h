@@ -7,7 +7,7 @@
 
 // Firmware version: shown on the boot screen, in the serial log and on the web page's Settings tab
 // (Firmware update). Raise it with every build that goes into the car; ENGINEERING.md (Version history) lists what changed.
-#define FW_VERSION "1.1.3"
+#define FW_VERSION "1.2"
 
 // The board in the Arduino IDE must be "ESP32S3 Dev Module" (Tools > Board > esp32), with
 // PSRAM: OPI PSRAM, Flash Size: 16MB, Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS),
@@ -147,6 +147,11 @@
 #define PERF_OBD_LAG_MS  120     // how late OBD road speed is, ms (performance timers; also in Settings)
 #define PEAK_HOLD_S      8       // peak telltales on the dials fall back this many seconds after a pull (0 = until the peak is reset)
 #define WARM_OIL_F       170     // "NOT WARM" until the oil reaches this (degF, as shown, after the oil offset)
+// the Warm-up page's other marks (degF), from this car's logs; all five can be changed on the web page
+#define WARM_CLT_F       185     // coolant (199-207 on the highway once warm, at 41 degF outside)
+#define WARM_CLUTCH_F    150     // gearbox clutch oil (7E1 1259)
+#define WARM_GBX_F       140     // gearbox oil (7E1 125A)
+#define WARM_DIFF_F      100     // sport diff (71D 1307, not confirmed: reached 99-136 on long drives)
 #define ALERT_POP_MS     6000    // a new warning shows as the big round pop-up this long, then as the banner
 #define SPLASH_MS        900     // shortest time the S badge shows at boot (incl. the fade-in); the first
                                  // page's background is drawn behind it, then it cuts straight to the gauge

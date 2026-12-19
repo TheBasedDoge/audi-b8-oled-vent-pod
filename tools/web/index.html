@@ -316,6 +316,13 @@ section[hidden] { display: none; }
       <div class="field"><label for="autoAlert">Jump to a warning<span>Any page switches to the page with the reading in trouble, with a banner. Tap the pod to dismiss.</span></label><input id="autoAlert" name="autoAlert" type="checkbox"></div>
       <div class="field"><label for="autoLaunch">Go to the Perf page for a launch<span>When the car is held at a standstill with the revs up (launch control or brake boosting), then back to your page after the run</span></label><input id="autoLaunch" name="autoLaunch" type="checkbox"></div>
       <div class="field"><label for="autoPull">Show the pull summary<span>For 8 seconds after each full-throttle pull, then back to your page</span></label><input id="autoPull" name="autoPull" type="checkbox"></div>
+      <h2>Warm-up</h2>
+      <div class="field"><label for="autoWarm">Show the Warm-up page on a cold start<span>When the oil is under its warm mark as the car comes on, the pod opens on the Warm-up page, then goes back to your page once the oil is warm. Changing page yourself in between keeps your choice.</span></label><input id="autoWarm" name="autoWarm" type="checkbox"></div>
+      <div class="field"><label for="warmOilF">Engine oil warm at<span>°F. Also where the warm-up ring round the edge ends and OIL WARM shows.</span></label><input id="warmOilF" name="warmOilF" type="number" step="1" min="60" max="250"></div>
+      <div class="field"><label for="warmCltF">Coolant warm at<span>°F</span></label><input id="warmCltF" name="warmCltF" type="number" step="1" min="60" max="250"></div>
+      <div class="field"><label for="warmClutchF">Clutch oil warm at<span>°F, the S tronic's clutch oil</span></label><input id="warmClutchF" name="warmClutchF" type="number" step="1" min="60" max="250"></div>
+      <div class="field"><label for="warmGbxF">Gearbox oil warm at<span>°F</span></label><input id="warmGbxF" name="warmGbxF" type="number" step="1" min="60" max="250"></div>
+      <div class="field"><label for="warmDiffF">Sport diff warm at<span>°F. The diff reading isn't confirmed yet.</span></label><input id="warmDiffF" name="warmDiffF" type="number" step="1" min="60" max="250"></div>
       <h2>Performance timers</h2>
       <div class="field"><label for="perfRollout">Time like a drag strip<span>Start the clock after the first foot of travel (1 ft rollout), as drag strips and magazines do. About 0.2–0.3 s quicker.</span></label><input id="perfRollout" name="perfRollout" type="checkbox"></div>
       <div class="field"><label for="obdLagMs">OBD speed delay<span>ms. How late the car's speed reading arrives, so it lines up with the G-meter. 120 until measured from a log.</span></label><input id="obdLagMs" name="obdLagMs" type="number" step="10" min="0" max="500"></div>
@@ -698,7 +705,7 @@ section[hidden] { display: none; }
 
   // ---------------------------------------------------------- settings
   const FIELDS = ["vPerPsi", "obdTrim", "oilTrimF", "redPsi", "shiftRpm", "redlineRpm", "peakHoldS", "telltale", "digital", "nightTheme", "brightDay", "brightDimMin",
-                  "brightDimMax", "autoAlert", "autoPull", "autoLaunch", "perfRollout", "obdLagMs", "logOn", "logEngineOnly", "logHz", "obdOn", "obdName", "wifiOn", "apSsid", "apPass"];
+                  "brightDimMax", "autoAlert", "autoPull", "autoLaunch", "autoWarm", "warmOilF", "warmCltF", "warmClutchF", "warmGbxF", "warmDiffF", "perfRollout", "obdLagMs", "logOn", "logEngineOnly", "logHz", "obdOn", "obdName", "wifiOn", "apSsid", "apPass"];
   async function loadSettings() {
     settings = await get("/api/settings");
     redPsi = settings.redPsi;

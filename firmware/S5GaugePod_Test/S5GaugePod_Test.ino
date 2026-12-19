@@ -53,6 +53,7 @@
 #include "health.h"           // one record per pull, for the Health tab
 #include "service.h"          // maintenance minder (Service tab)
 #include "guards.h"           // when a re-zero, update or scan may go ahead; trim limits
+#include "warmup.h"           // Warm-up page: the drive so far, oil estimate, the move there and back
 #include <stddef.h>
 #include <sys/time.h>
 
@@ -120,6 +121,14 @@ int               launchFrom = -1;             // page before a launch took the 
 uint32_t          engineSince = 0;             // engine running since (0 = not running)
 uint32_t          alertPopAt = 0;              // when the warning on screen popped up (big, then the banner)
 float             gColdOilF = gr::NOV;         // oil temp while it's still warming up (NOV = warm / unknown)
+wu::Tracker       gWarm;                       // Warm-up page: time / miles since the engine started, oil estimate, all warm
+wu::AutoPage      gWarmAuto;                   // to the Warm-up page on a cold start, and back once the oil is warm
+int               userPage = 0;                // the page you chose last (where the pod comes back to)
+bool              gWarmUserMoved = false;      // you changed page yourself since the pod went to Warm-up
+static float      warmMarks[5];                // oil, coolant, clutch oil, gearbox oil, diff (from the settings)
+static void warmMarksLoad() {
+  warmMarks[0] = S.warmOilF; warmMarks[1] = S.warmCltF; warmMarks[2] = S.warmClutchF; warmMarks[3] = S.warmGbxF; warmMarks[4] = S.warmDiffF;
+}
 gr::PullSum       pullHist[10];                // the last pulls, newest at [ (pullHistN - 1) % 10 ] (web page)
 int               pullHistN = 0;
 
@@ -767,7 +776,7 @@ static void setPage(int p, bool byUser = true) {
   page = (p + gr::P_COUNT) % gr::P_COUNT;
   pageAt = millis();
   autoPaged = !byUser;
-  if (byUser) { prefs.putInt("page", page); alertFrom = -1; pullFrom = -1; pullUntil = 0; launchFrom = -1; }
+  if (byUser) { prefs.putInt("page", page); userPage = page; gWarmUserMoved = true; alertFrom = -1; pullFrom = -1; pullUntil = 0; launchFrom = -1; }
   Serial.printf("[ui] page %d%s\n", page, byUser ? "" : " (auto)");
 }
 
@@ -980,17 +989,32 @@ static void watchStep(uint32_t now) {
   bool running = fresh(F_RPM, 1500) && val[F_RPM] > 400;
   if (!running) engineSince = 0; else if (!engineSince) engineSince = now;
   in.runSec = engineSince ? (now - engineSince) / 1000.0f + 0.01f : 0;
-  // warm-up cue: until the oil reaches WARM_OIL_F (back to cold only well below it, e.g. a cold start)
+  // warm-up cue: until the oil reaches its warm mark (back to cold only well below it, e.g. a cold start)
   {
     static bool warm = false, sawCold = false;
     if (running && gr::has(in.oil)) {
-      if (!warm && in.oil >= WARM_OIL_F) {
+      if (!warm && in.oil >= S.warmOilF) {
         warm = true;
         if (sawCold) { toast("OIL WARM - READY", 3000); Serial.printf("[warm] oil %.0f F: warmed up\n", in.oil); }
-      } else if (warm && in.oil < WARM_OIL_F - 25) warm = false;
+      } else if (warm && in.oil < S.warmOilF - 25) warm = false;
       if (!warm) sawCold = true;
       gColdOilF = warm ? gr::NOV : in.oil;
     } else gColdOilF = gr::NOV;
+  }
+  // Warm-up page: the drive so far, and the move to the page on a cold start and back once the oil is warm
+  {
+    warmMarksLoad();
+    const float t[5] = {in.oil, in.clt, rd(F_GBT1), rd(F_GBT2), rd(F_DIFT2)};
+    gWarm.step(now, running, t, fresh(F_KMH, 1500) ? (float)val[F_KMH] : gr::NOV, warmMarks);
+    wu::Act act = gWarmAuto.step(S.autoWarm, in.oil, S.warmOilF, page == gr::P_WARM, autoPaged, gWarmUserMoved);
+    if (act == wu::GO_WARM) {
+      gWarmUserMoved = false;
+      Serial.printf("[warm] oil %.0f F, under %.0f: to the Warm-up page\n", in.oil, S.warmOilF);
+      setPage(gr::P_WARM, false);
+    } else if (act == wu::GO_BACK) {
+      Serial.printf("[warm] oil warm: back to page %d\n", userPage);
+      setPage(userPage, false);
+    }
   }
   int pullsBefore = gWatch.pullsDone;
   gWatch.step(in);
@@ -1179,7 +1203,14 @@ static void renderFrame(uint32_t now) {
     // in drive logs as the screen and the log dropping to 2.5 updates a second for 6 s).
     if (el < ALERT_POP_MS) { d.alertBig = 1.0f; d.alertPulse = 0.0f; }
   }
-  if (!demo) d.coldOilF = gColdOilF;
+  if (!demo) {
+    d.coldOilF = gColdOilF;
+    warmMarksLoad();
+    d.warmMark = warmMarks;                         // Warm-up page
+    d.warmSecs = gWarm.secs(now); d.warmMi = gWarm.mi();
+    d.warmEtaMin = gWarm.etaMin(d.oilF, S.warmOilF);
+    d.warmDoneSecs = gWarm.doneSecs; d.warmDoneMi = gWarm.doneMi;
+  }
   if (!demo) {                                      // performance timers
     portENTER_CRITICAL(&perfMux);
     d.runState = gPerf.shownState(); d.runT060 = gPerf.liveT060; d.runT6130 = gPerf.liveT6130; d.runTQm = gPerf.liveTQm;
@@ -1327,6 +1358,11 @@ static void renderFrame(uint32_t now) {
     if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
   }
   if (d.toastA > 0) mix(d.toast, strlen(d.toast));
+  if (live && page == gr::P_WARM) {                  // the Warm-up page's clock, miles and estimate
+    float wv[] = {gr::has(d.warmSecs) ? floorf(d.warmSecs) : -1, gr::has(d.warmMi) ? roundf(d.warmMi * 10) : -1,
+                  d.warmEtaMin, d.warmDoneSecs, d.warmDoneMi};
+    mix(wv, sizeof(wv));
+  }
   if (!needFull && sig == lastSig) { skipped++; return; }
   lastSig = sig;
 
@@ -1378,7 +1414,7 @@ static void benchProfile() {
   for (int p = 0; p < NP; p++) faces[p] = pageFace(0, p);
   setTheme(false); setShift(0, 0); target(tmp);
   T("restore whole face (434 KB copy)", 5, [&](int) { beginFrame(faces[P_BOOST], true); tracking = false; });
-  static const char *names[gr::P_COUNT] = {"Boost", "Overview", "Temps", "Engine", "System", "G-force", "Perf", "Gears", "Fuel", "Heat", "Last pull"};
+  static const char *names[gr::P_COUNT] = {"Boost", "Overview", "Temps", "Warm-up", "Engine", "System", "G-force", "Perf", "Gears", "Fuel", "Heat", "Last pull"};
   for (int p = 0; p < NP; p++) {
     char n[40]; snprintf(n, sizeof(n), "%s frame (restore + draw)", names[p]);
     beginFrame(faces[p], true); tracking = false;
@@ -1773,7 +1809,13 @@ void setup() {
     if (seen != (1 << gr::SI_COUNT) - 1) memcpy(sysOrder, gr::SYS_DEFAULT_ORDER, sizeof(sysOrder));
   } else memcpy(sysOrder, gr::SYS_DEFAULT_ORDER, sizeof(sysOrder));
   page = prefs.getInt("page", START_PAGE);
+  // 1.2 put the Warm-up page after Temps: a page saved by an older build from Engine on moves up one
+  if (prefs.getUChar("pagev", 1) < 2) {
+    if (page >= gr::P_WARM && page < gr::P_COUNT - 1) { page++; prefs.putInt("page", page); }
+    prefs.putUChar("pagev", 2);
+  }
   if (page < 0 || page >= gr::P_COUNT) page = START_PAGE;
+  userPage = page;
 #if LIGHT_SENSE_ENABLED
   analogSetPinAttenuation(PIN_LIGHT_SENSE, ADC_11db);
   lightV = analogReadMilliVolts(PIN_LIGHT_SENSE) / 1000.0f * LIGHT_DIV_RATIO;   // start in the right theme
@@ -1943,7 +1985,7 @@ void loop() {
     // 2 F past its edge, so a reading on the line doesn't flick it back and forth
     static constexpr float WARM_SPAN_F = 80;
     auto stepAt = [](float f) {
-      float x = (f - (WARM_OIL_F - WARM_SPAN_F)) / WARM_SPAN_F * gr::COLD_STEPS;
+      float x = (f - (S.warmOilF - WARM_SPAN_F)) / WARM_SPAN_F * gr::COLD_STEPS;
       return x < 0 ? 1 : x >= gr::COLD_STEPS ? gr::COLD_STEPS : 1 + (int)x;
     };
     int want = gr::coldRing;

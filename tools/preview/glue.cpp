@@ -122,4 +122,33 @@ void g_alert(int on, int red, float big, float pulse) {
   dat.alertNote = red ? "BANK 1" : ""; dat.alertBig = on ? big : 0; dat.alertPulse = pulse;
 }
 
+// Warm-up page: the readings, the time and miles since the engine started, the outside temperature,
+// the oil's estimated minutes to warm, and when everything got warm (NaN / NOV = not yet).
+// g_render_warm draws it with the warm-up ring round the edge as the car does while the oil is
+// cold (other pages here stay without it).
+static const float warmMarks[5] = {170, 185, 150, 140, 100};
+static int warmRingStep = 0;
+void g_warm(float oil, float clt, float clu, float gbx, float dif, float secs, float mi, float amb, float eta, float doneS, float doneMi) {
+  dat.obd = true; dat.oilF = oil; dat.cltF = clt; dat.clutchF = clu; dat.gbxF = gbx; dat.diffF = dif;
+  dat.warmSecs = secs; dat.warmMi = mi; dat.ambF = amb; dat.warmEtaMin = eta; dat.warmDoneSecs = doneS; dat.warmDoneMi = doneMi;
+  dat.warmMark = warmMarks;
+  float x = (oil - (warmMarks[0] - WARM_SPAN_F)) / WARM_SPAN_F * COLD_STEPS;
+  warmRingStep = oil >= warmMarks[0] ? 0 : x < 0 ? 1 : x >= COLD_STEPS ? COLD_STEPS : 1 + (int)x;
+}
+static uint16_t WFACE[W * H];
+static int wfaceKey = -1;
+void g_render_warm(float nowMs) {
+  int key = (night ? 16 : 0) + warmRingStep;
+  setTheme(night);
+  if (key != wfaceKey) {
+    target(WFACE); coldRing = warmRingStep; renderStatic(P_WARM, cfg); coldRing = 0;
+    wfaceKey = key;
+  }
+  target(FB);
+  beginFrame(WFACE, true);
+  renderDynamic(P_WARM, cfg, dat, nowMs);
+  int16_t runs[16][2];
+  endFrame(runs, 16);
+}
+
 }  // extern "C"

@@ -15,6 +15,9 @@ struct Settings {
   bool    autoAlert;        // jump to the page of a value in warning (and come back after)
   bool    autoPull;         // show the Last Pull page for a few seconds after a pull
   bool    autoLaunch;       // go to the Perf page when the car is held for a launch (high steady RPM at a standstill)
+  bool    autoWarm;         // show the Warm-up page when the car starts cold, back to your page once the oil is warm
+  // warm-up: each one's warm mark (degF; the oil's also ends the warm-up ring round the edge)
+  float   warmOilF, warmCltF, warmClutchF, warmGbxF, warmDiffF;
   // performance timers
   bool    perfRollout;      // start 0-60 and 1/4 mile after the first foot of travel (drag strip / magazine timing)
   float   obdLagMs;         // how late OBD speed is, ms (the timers line it up with the G-meter)
@@ -39,6 +42,7 @@ static Settings S;
 
 static void settingsDefaults(Settings &s) {
   s.vPerPsi = AWE_V_PER_PSI; s.obdTrim = true; s.oilTrimF = 0; s.autoAlert = true; s.autoPull = true; s.autoLaunch = true;
+  s.autoWarm = true; s.warmOilF = WARM_OIL_F; s.warmCltF = WARM_CLT_F; s.warmClutchF = WARM_CLUTCH_F; s.warmGbxF = WARM_GBX_F; s.warmDiffF = WARM_DIFF_F;
   s.perfRollout = false; s.obdLagMs = PERF_OBD_LAG_MS;
   s.redPsi = GAUGE_RED_PSI; s.shiftRpm = SHIFT_RPM; s.redlineRpm = REDLINE_RPM; s.peakHoldS = PEAK_HOLD_S;
   s.telltale = SHOW_TELLTALE; s.digital = SHOW_DIGITAL; s.nightTheme = NIGHT_THEME;
@@ -59,6 +63,12 @@ static void settingsLoad(Preferences &p) {
   S.autoAlert   = p.getBool("s.aal", S.autoAlert);
   S.autoPull    = p.getBool("s.apl", S.autoPull);
   S.autoLaunch  = p.getBool("s.alc", S.autoLaunch);
+  S.autoWarm    = p.getBool("s.awu", S.autoWarm);
+  S.warmOilF    = p.getFloat("s.wuo", S.warmOilF);
+  S.warmCltF    = p.getFloat("s.wuc", S.warmCltF);
+  S.warmClutchF = p.getFloat("s.wuk", S.warmClutchF);
+  S.warmGbxF    = p.getFloat("s.wug", S.warmGbxF);
+  S.warmDiffF   = p.getFloat("s.wud", S.warmDiffF);
   S.perfRollout = p.getBool("s.rol", S.perfRollout);
   S.obdLagMs    = p.getFloat("s.lag", S.obdLagMs);
   S.redPsi      = p.getFloat("s.red", S.redPsi);
@@ -90,12 +100,17 @@ static void settingsLoad(Preferences &p) {
   if (!(S.vPerPsi > 0.02f && S.vPerPsi < 0.3f)) S.vPerPsi = AWE_V_PER_PSI;
   if (S.logHz < 1 || S.logHz > 25) S.logHz = LOG_HZ;
   if (!(S.oilTrimF >= -30 && S.oilTrimF <= 30)) S.oilTrimF = 0;
+  auto warmOk = [](float &v, float def) { if (!(v >= 60 && v <= 250)) v = def; };
+  warmOk(S.warmOilF, WARM_OIL_F); warmOk(S.warmCltF, WARM_CLT_F); warmOk(S.warmClutchF, WARM_CLUTCH_F);
+  warmOk(S.warmGbxF, WARM_GBX_F); warmOk(S.warmDiffF, WARM_DIFF_F);
   if (strlen(S.apPass) < 8) strlcpy(S.apPass, WIFI_AP_PASS, sizeof(S.apPass));
 }
 
 static void settingsSave(Preferences &p) {
   p.putFloat("s.vpp", S.vPerPsi); p.putBool("s.trim", S.obdTrim); p.putFloat("s.oilt", S.oilTrimF);
   p.putBool("s.aal", S.autoAlert); p.putBool("s.apl", S.autoPull); p.putBool("s.alc", S.autoLaunch);
+  p.putBool("s.awu", S.autoWarm); p.putFloat("s.wuo", S.warmOilF); p.putFloat("s.wuc", S.warmCltF);
+  p.putFloat("s.wuk", S.warmClutchF); p.putFloat("s.wug", S.warmGbxF); p.putFloat("s.wud", S.warmDiffF);
   p.putBool("s.rol", S.perfRollout); p.putFloat("s.lag", S.obdLagMs);
   p.putFloat("s.red", S.redPsi); p.putFloat("s.shift", S.shiftRpm); p.putFloat("s.redl", S.redlineRpm); p.putFloat("s.phold", S.peakHoldS);
   p.putBool("s.tell", S.telltale); p.putBool("s.digi", S.digital); p.putBool("s.night", S.nightTheme);
@@ -106,7 +121,7 @@ static void settingsSave(Preferences &p) {
 }
 
 static void settingsClear(Preferences &p) {
-  const char *keys[] = {"s.vpp", "s.trim", "s.oilt", "s.aal", "s.apl", "s.alc", "s.rol", "s.lag", "s.red", "s.shift", "s.redl", "s.phold", "s.tell", "s.digi", "s.night", "s.bday", "s.bmin",
+  const char *keys[] = {"s.vpp", "s.trim", "s.oilt", "s.aal", "s.apl", "s.alc", "s.awu", "s.wuo", "s.wuc", "s.wuk", "s.wug", "s.wud", "s.rol", "s.lag", "s.red", "s.shift", "s.redl", "s.phold", "s.tell", "s.digi", "s.night", "s.bday", "s.bmin",
                         "s.bmax", "s.wifi", "s.ssid", "s.pass", "s.obd", "s.obdn", "s.log", "s.loge", "s.loghz"};
   for (const char *k : keys) p.remove(k);
   settingsDefaults(S);

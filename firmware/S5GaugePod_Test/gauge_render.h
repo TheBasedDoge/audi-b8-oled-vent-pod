@@ -41,7 +41,7 @@ static const float C = 233.0f;
 static const float PI_F = 3.14159265f, D2R = PI_F / 180.0f, R2D = 180.0f / PI_F;
 static const float PSI_TO_INHG = 2.03602f, PSI_TO_BAR = 0.0689476f;
 
-enum Page { P_BOOST = 0, P_OVERVIEW, P_TEMPS, P_ENGINE, P_SYSTEM, P_GFORCE, P_PERF, P_GEARS, P_FUEL, P_HEAT, P_PULL, P_COUNT };
+enum Page { P_BOOST = 0, P_OVERVIEW, P_TEMPS, P_WARM, P_ENGINE, P_SYSTEM, P_GFORCE, P_PERF, P_GEARS, P_FUEL, P_HEAT, P_PULL, P_COUNT };
 
 // Everything that changes the static face (from config.h on the car, sliders in the preview)
 struct Cfg {
@@ -108,6 +108,11 @@ struct Data {
   float alertBig = 0, alertPulse = 0;                  // pop-up opacity; 0..1 pulse phase of its ring
   // warm-up: oil temperature while it's below about 170 F (NOV = warm, or no reading)
   float coldOilF = NOV;
+  // Warm-up page: the warm mark for oil, coolant, clutch oil, gearbox oil, diff (degF; null = page
+  // not used), time and miles since the engine started, and the oil's estimated minutes to warm
+  // (NOV = no estimate); warmDoneSecs / warmDoneMi: when everything got there (NOV = not yet)
+  const float *warmMark = nullptr;
+  float warmSecs = NOV, warmMi = NOV, warmEtaMin = NOV, warmDoneSecs = NOV, warmDoneMi = NOV;
   const PullSum *pull = nullptr;                       // last pull (Last Pull page)
 };
 
@@ -1506,11 +1511,91 @@ static Col coldCol(int step) {
   const Col &a = stops[i], &b = stops[i + 1];
   return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
 }
+
+// ================================================================ WARM-UP
+// Engine oil, coolant, clutch oil, gearbox oil and the diff against their warm marks, one row each.
+// Each row is as wide as the circle at its height (label at the left edge, value at the right, the
+// bar across), so the block follows the round screen. A bar fills from the outside temperature
+// (where a cold start begins) up to the mark, coloured like the warm-up ring round the edge (blue,
+// cyan, green), and is full and green once there; with no outside temperature it fills over the
+// last WARM_SPAN_F. Underneath: when the oil will be warm, then OIL WARM, then how long it all
+// took; and the drive so far (time, miles, outside).
+static const float WARM_SPAN_F = 80;
+static const char *const WARM_NAMES[5] = {"ENGINE OIL", "COOLANT", "CLUTCH OIL", "GEARBOX OIL", "DIFF"};
+static const float WARM_DEF_MARK[5] = {170, 185, 150, 140, 100};
+static inline float warmFrac(float t, float mark, float amb) {
+  float lo = (has(amb) && amb < mark - 10) ? amb : mark - WARM_SPAN_F;
+  return clampf((t - lo) / (mark - lo), 0, 1);
+}
+static inline Col warmCol(float frac) { return frac >= 1 ? kGreen : coldCol(1 + (int)(frac * COLD_STEPS)); }
+static char *clockStr(char *b, float secs) {                // m:ss, or h:mm:ss past an hour
+  int t = (int)maxf(0, secs), h = t / 3600, m = (t / 60) % 60, sec = t % 60;
+  char *p = b;
+  auto two = [&](int n, bool pad) { if (pad || n >= 10) *p++ = (char)('0' + n / 10); *p++ = (char)('0' + n % 10); };
+  if (h) { two(h, false); *p++ = ':'; two(m, true); } else two(m, false);
+  *p++ = ':'; two(sec, true); *p = 0;
+  return b;
+}
+struct WarmRow { float t, mark, frac; bool ok, warm; Col c; };
+static WarmRow warmRow(const Data &d, int i) {
+  const float t[5] = {d.oilF, d.cltF, d.clutchF, d.gbxF, d.diffF};
+  WarmRow r;
+  r.t = t[i]; r.mark = d.warmMark ? d.warmMark[i] : WARM_DEF_MARK[i];
+  r.ok = d.obd && has(r.t);
+  r.frac = r.ok ? warmFrac(r.t, r.mark, d.ambF) : 0;
+  r.warm = r.ok && r.t >= r.mark;
+  r.c = !r.ok ? kDim : r.warm ? kGreen : warmCol(r.frac);
+  return r;
+}
+static const float WF_R = 192;                               // the rows' circle, inside the edge ring
+static const float WF_Y0 = C - 112, WF_DY = 48;
+static inline float wfHalf(int i) {                          // half-width at the row's furthest point from the middle
+  float y = WF_Y0 + i * WF_DY, top = fabs_(y - 12 - C), bot = fabs_(y + 21 - C), dy = maxf(top, bot);
+  return sqrt_(WF_R * WF_R - dy * dy);
+}
+static void warmStatic(const Cfg &) {
+  face();
+  label(C20, "WARM UP", C, C - 164, kLabel);               // (a "-" would draw as a minus sign)
+  for (int i = 0; i < 5; i++) {
+    float y = WF_Y0 + i * WF_DY, h = wfHalf(i);
+    text(C20, WARM_NAMES[i], C - h, y, kLabel, -1, 1.2f);
+    rect(C - h, y + 18, 2 * h, 5, kFaint);
+  }
+}
+static void warmDynamic(const Cfg &, const Data &d) {
+  char v[16], s[64];
+  for (int i = 0; i < 5; i++) {
+    WarmRow r = warmRow(d, i);
+    float y = WF_Y0 + i * WF_DY, h = wfHalf(i);
+    if (!r.ok) { text(R32, "--", C + h, y, kDim, 1); continue; }
+    text(R32, cat(s, fmt(v, r.t, 0), "\302\260"), C + h, y, r.c, 1);
+    float w = 2 * h * (r.warm ? 1 : r.frac);
+    if (w >= 1) rect(C - h, y + 18, w, 5, r.c);
+  }
+  // when the oil will be warm (the car's font draws "~" like a minus, so no "about"), then OIL WARM,
+  // then how long everything took
+  WarmRow oil = warmRow(d, 0);
+  s[0] = 0; Col c = kGreen;
+  if (has(d.warmDoneSecs)) {
+    cat(s, "ALL WARM IN ", clockStr(v, d.warmDoneSecs));
+    if (has(d.warmDoneMi)) { fmt(v, d.warmDoneMi, 1); cat(s, s, " \302\267 ", v); cat(s, s, " MI"); }
+  } else if (oil.warm) cat(s, "OIL WARM");
+  else if (oil.ok && has(d.warmEtaMin)) { fmt(v, maxf(1, d.warmEtaMin), 0); cat(s, "OIL WARM IN ", v, " MIN"); c = oil.c; }
+  if (s[0]) text(C20, s, C, C + 138, c, 0, 1.2f);
+  s[0] = 0;
+  if (has(d.warmSecs)) clockStr(s, d.warmSecs);
+  if (has(d.warmMi)) { fmt(v, d.warmMi, 1); cat(s, s, s[0] ? " \302\267 " : "", v); cat(s, s, " MI"); }
+  if (has(d.ambF)) { fmt(v, d.ambF, 0); cat(s, s, s[0] ? " \302\267 " : "", v); cat(s, s, "\302\260F OUT"); }
+  if (s[0]) text(C16, s, C, C + 166, kGrey, 0, 1.0f);
+  status(d, C + 194);
+}
+
 static void renderStatic(int page, const Cfg &k) {
   switch (page) {
     case P_BOOST:  boostStatic(k);  break;
     case P_OVERVIEW: overviewStatic(k); break;
     case P_TEMPS:  tempsStatic(k);  break;
+    case P_WARM:   warmStatic(k);   break;
     case P_ENGINE: engineStatic(k); break;
     case P_GFORCE: gforceStatic(k); break;
     case P_PERF:   perfStatic(k);   break;
@@ -1529,6 +1614,7 @@ static void renderDynamic(int page, const Cfg &k, const Data &d, float nowMs) {
     case P_BOOST:  boostDynamic(k, d);          break;
     case P_OVERVIEW: overviewDynamic(k, d);     break;
     case P_TEMPS:  tempsDynamic(k, d);          break;
+    case P_WARM:   warmDynamic(k, d);           break;
     case P_ENGINE: engineDynamic(k, d, nowMs);  break;
     case P_GFORCE: gforceDynamic(k, d);         break;
     case P_PERF:   perfDynamic(k, d);           break;

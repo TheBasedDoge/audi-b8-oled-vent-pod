@@ -17,3 +17,5 @@ firmware/release/
 # Early mock-ups drawn with the car's own badge (kept locally)
 docs/boost-target-mockup.png
 docs/gauge-layout-mockup.png
+# Browser preview built with the car's own font and badge (never published)
+docs/screen-mockup-car.html

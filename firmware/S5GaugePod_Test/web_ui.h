@@ -125,6 +125,8 @@ static void hSettingsGet() {
   String s = "{";
   s += "\"vPerPsi\":" + jnum(S.vPerPsi, 4) + ",\"obdTrim\":" + String(S.obdTrim) + ",\"oilTrimF\":" + jnum(S.oilTrimF, 0);
   s += ",\"autoAlert\":" + String(S.autoAlert) + ",\"autoPull\":" + String(S.autoPull) + ",\"autoLaunch\":" + String(S.autoLaunch);
+  s += ",\"autoWarm\":" + String(S.autoWarm) + ",\"warmOilF\":" + jnum(S.warmOilF, 0) + ",\"warmCltF\":" + jnum(S.warmCltF, 0);
+  s += ",\"warmClutchF\":" + jnum(S.warmClutchF, 0) + ",\"warmGbxF\":" + jnum(S.warmGbxF, 0) + ",\"warmDiffF\":" + jnum(S.warmDiffF, 0);
   s += ",\"perfRollout\":" + String(S.perfRollout) + ",\"obdLagMs\":" + jnum(S.obdLagMs, 0);
   s += ",\"trimPsi\":" + jnum(gPsiTrim, 2) + ",\"trimN\":" + String((unsigned)gTrimN);
   s += ",\"redPsi\":" + jnum(S.redPsi, 0) + ",\"shiftRpm\":" + jnum(S.shiftRpm, 0) + ",\"redlineRpm\":" + jnum(S.redlineRpm, 0) + ",\"peakHoldS\":" + jnum(S.peakHoldS, 0);
@@ -170,6 +172,12 @@ static void hSettingsPost() {
   S.autoAlert = argb("autoAlert", S.autoAlert);
   S.autoPull  = argb("autoPull", S.autoPull);
   S.autoLaunch = argb("autoLaunch", S.autoLaunch);
+  S.autoWarm  = argb("autoWarm", S.autoWarm);
+  S.warmOilF  = argf("warmOilF", S.warmOilF, 60, 250);
+  S.warmCltF  = argf("warmCltF", S.warmCltF, 60, 250);
+  S.warmClutchF = argf("warmClutchF", S.warmClutchF, 60, 250);
+  S.warmGbxF  = argf("warmGbxF", S.warmGbxF, 60, 250);
+  S.warmDiffF = argf("warmDiffF", S.warmDiffF, 60, 250);
   S.perfRollout = argb("perfRollout", S.perfRollout);
   S.obdLagMs  = argf("obdLagMs", S.obdLagMs, 0, 500);
   S.logOn     = argb("logOn", S.logOn);
