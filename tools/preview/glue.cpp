@@ -135,6 +135,13 @@ void g_warm(float oil, float clt, float clu, float gbx, float dif, float secs, f
   float x = (oil - (warmMarks[0] - WARM_SPAN_F)) / WARM_SPAN_F * COLD_STEPS;
   warmRingStep = oil >= warmMarks[0] ? 0 : x < 0 ? 1 : x >= COLD_STEPS ? COLD_STEPS : 1 + (int)x;
 }
+// Settings page (swipe up on the car): the menu (view 0) or the trouble codes (view 1), with sample codes
+static const SetDtc demoCodes[3] = {{0x0302, 0, 0}, {0x0171, 1, 0}, {0x0730, 0, 1}};
+void g_settings(int view) {
+  dat.setView = (uint8_t)view; dat.setObd = "CONNECTED"; dat.setObdTone = 1; dat.setWarm = true;
+  dat.setDtcN = 3; dat.setDtc = demoCodes; dat.setDtcState = 2; dat.setDtcMsg = "3 codes";
+  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.3";
+}
 static uint16_t WFACE[W * H];
 static int wfaceKey = -1;
 void g_render_warm(float nowMs) {

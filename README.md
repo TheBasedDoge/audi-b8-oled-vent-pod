@@ -8,7 +8,7 @@ A round 1.43″ AMOLED gauge for the driver's air vent of the B8 / B8.5 Audi S4 
 
 It started as a replacement for the dial of an AWE Tuning vent boost gauge and kept everything else from that kit: the boost tap, hose, fume filter, sender and both wiring harnesses. Nothing new runs through the dash.
 
-**Status:** firmware 1.2, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
+**Status:** firmware 1.3, in daily use in a 2016 S5 3.0T since October 2026. It should fit any B8 / B8.5 S4 or S5 vent that takes the AWE gauge. The standard OBD readings work on any of them; the gearbox, differential and other Audi-specific identifiers were found on this one car and may differ on other engines, gearboxes and years (see [IDENTIFIERS.md](IDENTIFIERS.md)).
 
 | Before: the AWE gauge it replaces | At night |
 |---|---|
@@ -36,6 +36,7 @@ Swipe to change screens, tap to dismiss a warning, hold 1 s to reset peaks, hold
 | **Fuel** | AFR on both banks, injector duty, knock, high- and low-pressure fuel |
 | **Heat** | Both catalyst temperatures, outside air, before-supercharger air, intercooler pump |
 | **Last pull** | Summary after each hard pull: peak boost, gears, worst knock, leanest AFR, intake heat rise, fuel-pressure shortfall |
+| **Settings** (swipe up) | Release the OBD adapter for a phone app, read and clear trouble codes, the Warm-up page on or off |
 
 The screens are drawn by one piece of C++ (`gauge_render.h`). The same file compiles to WebAssembly for an interactive browser preview, [`docs/screen-mockup.html`](docs/screen-mockup.html): download it and open it locally to drive the gauges with sliders or a simulated drive.
 

@@ -313,7 +313,8 @@ static String jesc(const char *t) {         // JSON string escape (adapter text 
 
 static void hObd() {
   String s = "{\"state\":\""; s += obd::stateName(obd::state);
-  s += "\",\"msg\":\""; s += jesc(obd::lastMsg);
+  s += "\",\"released\":"; s += obd::released ? "true" : "false";
+  s += ",\"msg\":\""; s += jesc(obd::lastMsg);
   s += "\",\"dev\":\""; s += jesc(obd::devName);
   s += "\",\"addr\":\""; s += obd::devAddr;
   s += "\",\"rate\":"; s += jnum(obd::rate, 1);
@@ -591,6 +592,44 @@ static void hSelfPost() {
   obd::selfReq = true;
   sendJson("{\"ok\":true}");
 }
+// Trouble codes (the OBD tab; the pod's Settings page does the same)
+static void hDtcGet() {
+  String s; s.reserve(1200);
+  static obd::Dtc tab[obd::DTC_MAX];
+  char msg[64];
+  portENTER_CRITICAL(&obd::dtcMux);
+  int n = obd::dtcN; memcpy(tab, obd::dtcTab, sizeof(obd::Dtc) * n);
+  uint8_t st = obd::dtcState; uint32_t at = obd::dtcAt;
+  strlcpy(msg, obd::dtcMsg, sizeof(msg));
+  portEXIT_CRITICAL(&obd::dtcMux);
+  static const char *states[] = {"none", "reading", "read", "failed", "clearing", "cleared", "notcleared"};
+  s = "{\"state\":\""; s += states[st < 7 ? st : 0];
+  s += "\",\"msg\":\""; s += jesc(msg);
+  s += "\",\"age\":"; s += at ? String((millis() - at) / 1000) : "null";
+  s += ",\"codes\":[";
+  for (int i = 0; i < n; i++) {
+    char c[8]; dtcn::text(tab[i].raw, c);
+    const char *nm = dtcn::name(tab[i].raw);
+    if (i) s += ",";
+    s += "{\"code\":\""; s += c; s += "\",\"kind\":"; s += tab[i].kind; s += ",\"ecu\":"; s += tab[i].ecu;
+    s += ",\"name\":"; if (nm) { s += "\""; s += nm; s += "\""; } else s += "null";
+    s += "}";
+  }
+  s += "]}";
+  sendJson(s);
+}
+static void hDtcPost() {
+  String d = server.arg("do");
+  if (obd::released) { sendJson("{\"ok\":false,\"error\":\"OBD is released on the pod (Settings, OBD) for a phone app.\"}"); return; }
+  if (obd::state != obd::S_RUN) { sendJson("{\"ok\":false,\"error\":\"The car isn't answering (ignition on, OBD connected?)\"}"); return; }
+  if (obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING) { sendJson("{\"ok\":false,\"error\":\"Busy: wait a moment.\"}"); return; }
+  if (d == "clear") {
+    if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { sendJson("{\"ok\":false,\"error\":\"Only with the car stopped.\"}"); return; }
+    if (!obd::fresh(obd::F_RPM, 3000) || obd::val[obd::F_RPM] > 300) { sendJson("{\"ok\":false,\"error\":\"Switch the engine off first (ignition on).\"}"); return; }
+    obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
+  } else { obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1; }
+  sendJson("{\"ok\":true}");
+}
 static void hCatsBin() {
   File f = FFat.open("/cats.bin", "r");
   if (!f) { server.send(404, "text/plain", "no catalyst results yet"); return; }
@@ -779,6 +818,8 @@ static void begin() {
   server.on("/scan.csv", HTTP_GET, hScanCsv);
   server.on("/api/time", HTTP_POST, hTime);
   server.on("/api/svc", HTTP_GET, hSvcGet);
+  server.on("/api/dtc", HTTP_GET, hDtcGet);
+  server.on("/api/dtc", HTTP_POST, hDtcPost);
   server.on("/api/svc", HTTP_POST, hSvcPost);
   const char *hdrs[] = {"X-Size"};
   server.collectHeaders(hdrs, 1);

@@ -283,5 +283,52 @@ static bool parseMode06Mask(const char *reply, uint8_t base, uint32_t &mask) {
   }
   return false;
 }
+// ---------------------------------------------------------------- trouble codes (Mode 03 / 07 / 0A)
+// Mode 03 stored, 07 pending, 0A permanent. A reply line is "43" (or 47 / 4A), on CAN a count byte,
+// then two bytes per code ("430203020171" = 2 codes, P0302 and P0171), several frames joined, maybe
+// one line per ECU. A code is kept as its two raw bytes: P0302 = 0x0302, P2187 = 0x2187,
+// U0100 = 0xC100 (the top two bits say P C B U). 0000 is padding. Returns how many codes (each once),
+// 0 for "none" (a "43 00" reply, or NO DATA), -1 if nothing usable came back.
+static int parseDtcs(const char *reply, uint8_t mode, uint16_t *out, int maxOut) {
+  if (classify(reply) == NODATA) return 0;
+  char joined[480];
+  joinFrames(reply, joined, sizeof(joined));
+  const uint8_t want = (uint8_t)(0x40 + mode);
+  int n = 0; bool any = false;
+  for (const char *p = joined; *p; ) {
+    char line[200]; int L = 0;
+    while (*p && *p != '\r' && *p != '\n') { if (hexv(*p) >= 0 && L < (int)sizeof(line) - 1) line[L++] = *p; p++; }
+    while (*p == '\r' || *p == '\n') p++;
+    line[L] = 0;
+    if (L < 2 || L % 2) continue;
+    auto byteAt = [&](int k) { return (uint8_t)(hexv(line[k * 2]) * 16 + hexv(line[k * 2 + 1])); };
+    int nb = L / 2;
+    if (byteAt(0) != want) continue;
+    any = true;
+    int k = 1;
+    if ((nb - 1) % 2 == 1) k = 2;                    // CAN: a count byte first (then an even number left)
+    for (; k + 1 < nb; k += 2) {
+      uint16_t raw = (uint16_t)(byteAt(k) << 8 | byteAt(k + 1));
+      if (!raw) continue;
+      bool dup = false;
+      for (int i = 0; i < n; i++) if (out[i] == raw) dup = true;
+      if (!dup && n < maxOut) out[n++] = raw;
+    }
+  }
+  return any ? n : -1;
+}
+// Mode 04 (clear): true if any ECU said yes ("44"); a refusal is "7F 04 xx" (22: conditions not
+// right, e.g. the engine running)
+static bool clearOk(const char *reply) {
+  char joined[160];
+  joinFrames(reply, joined, sizeof(joined));
+  for (const char *p = joined; *p; ) {
+    char line[64]; int L = 0;
+    while (*p && *p != '\r' && *p != '\n') { if (hexv(*p) >= 0 && L < (int)sizeof(line) - 1) line[L++] = *p; p++; }
+    while (*p == '\r' || *p == '\n') p++;
+    if (L >= 2 && line[0] == '4' && line[1] == '4') return true;
+  }
+  return false;
+}
 
 }  // namespace obdp

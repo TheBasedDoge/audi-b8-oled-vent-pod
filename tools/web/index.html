@@ -371,6 +371,11 @@ section[hidden] { display: none; }
     <p class="note">Talks to the ELM327 directly, for example ATRV, 0100 or 221001 (these go to the engine). To ask another module, put its address first: 7E1:221035 22126A asks the gearbox, up to four at once. The pod pauses its own polling while it waits.</p>
     <div class="console"><input id="cmd" maxlength="40" placeholder="ATRV" aria-label="ELM327 command"><button id="b-send">Send</button></div>
     <pre class="reply" id="reply"></pre>
+    <h2>Trouble codes</h2>
+    <p class="note">Stored, pending and permanent codes from the engine and the gearbox (standard OBD, the same as a phone app reads). The pod's Settings page (swipe up) shows them too. Clearing needs the car stopped and the engine off with the ignition on. It also resets the readiness monitors, so an emissions inspection would have to wait for them to run again.</p>
+    <div class="row"><button id="b-dtc">Read codes</button><button id="b-dtcclr">Clear codes</button></div>
+    <p class="note" id="dtc-status"></p>
+    <div id="dtc-list"></div>
     <h2>ECU self-tests</h2>
     <p class="note">The engine computer tests the catalysts, O2 sensors, valve timing and evap system itself and keeps each result with its pass/fail limits. This reads them all (a second or two). A test only has a real result once the ECU has run it since the codes were last cleared, usually during a steady cruise.</p>
     <div class="row"><button id="b-self">Read self-tests</button></div>
@@ -438,7 +443,7 @@ section[hidden] { display: none; }
     for (const t of ["live", "runs", "health", "svc", "logs", "set", "obd"]) $("tab-" + t).hidden = t !== tab;
     if (tab === "svc") loadSvc();
     if (tab === "health") loadHealth();
-    if (tab === "obd") loadSelf();
+    if (tab === "obd") { loadSelf(); loadDtc(); }
     if (tab === "logs") loadLogs();
     if (tab === "runs") loadRuns();
     if (tab === "set") loadSettings();
@@ -862,7 +867,7 @@ section[hidden] { display: none; }
       try {
         const d = await get("/api/obd");
         $("obdfacts").innerHTML = [
-          ["State", d.state + (d.msg ? ` (${d.msg})` : "")], ["Adapter", d.dev ? `${d.dev} (${d.addr})` : "none yet"],
+          ["State", d.released ? "released on the pod for a phone app (Settings, OBD to reconnect)" : d.state + (d.msg ? ` (${d.msg})` : "")], ["Adapter", d.dev ? `${d.dev} (${d.addr})` : "none yet"],
           ["Replies", d.rate ? d.rate.toFixed(1) + " per second" : "--"],
           ["Adapter firmware", d.elm || "--"], ["Protocol", d.proto || "--"],
           ["Requests go to", d.state === "running" ? (d.ecu ? "engine ECU (7E0)" : "all ECUs (7DF)") + (d.suffix ? ", fast reply on" + (d.suffix22 ? " (Mode 01 and 22)" : " (Mode 01)") : "") : "--"],
@@ -1003,6 +1008,26 @@ section[hidden] { display: none; }
   $("b-self").onclick = async () => {
     const r = await post("/api/selftest", {}); if (!r.ok) { toast(r.error || "Not started"); return; }
     $("b-self").disabled = true; selfWait = true; $("st-status").textContent = "Reading the self-tests…"; setTimeout(loadSelf, 900);
+  };
+
+  // ---------------------------------------------------------- trouble codes
+  const DTC_KIND = ["Stored", "Pending", "Permanent"], DTC_ECU = ["Engine", "Gearbox"];
+  async function loadDtc() {
+    let d; try { d = await get("/api/dtc"); } catch (e) { return; }
+    const busy = d.state === "reading" || d.state === "clearing";
+    $("b-dtc").disabled = $("b-dtcclr").disabled = busy;
+    $("dtc-status").textContent = busy ? (d.state === "reading" ? "Reading the codes…" : "Clearing…") :
+      d.state === "failed" ? "Not read: " + d.msg + "." : d.state === "notcleared" ? "Not cleared: " + d.msg + "." :
+      d.age == null ? "" : (d.codes.length ? `${d.codes.length} code${d.codes.length > 1 ? "s" : ""}` : "No codes") + `, read ${d.age < 90 ? d.age + " s" : Math.round(d.age / 60) + " min"} ago.`;
+    $("dtc-list").innerHTML = !busy && d.codes.length ? `<div class="cwrap"><table class="cands"><thead><tr><th>Code</th><th>What it is</th><th>Kind</th><th>Module</th></tr></thead><tbody>` +
+      d.codes.map(c => `<tr><td><b>${esc(c.code)}</b></td><td>${c.name ? esc(c.name.charAt(0) + c.name.slice(1).toLowerCase()) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi"}</td><td>${DTC_KIND[c.kind] || ""}</td><td>${DTC_ECU[c.ecu] || ""}</td></tr>`).join("") +
+      "</tbody></table></div>" : "";
+    if (busy) setTimeout(loadDtc, 800);
+  }
+  $("b-dtc").onclick = async () => { const r = await post("/api/dtc", { do: "read" }); if (!r.ok) { toast(r.error || "Not started"); return; } setTimeout(loadDtc, 300); };
+  $("b-dtcclr").onclick = async () => {
+    if (!confirm("Clear the trouble codes in the engine and gearbox? This also resets the readiness monitors.")) return;
+    const r = await post("/api/dtc", { do: "clear" }); if (!r.ok) { toast(r.error || "Not cleared"); return; } setTimeout(loadDtc, 300);
   };
 
   // ---------------------------------------------------------- health trends

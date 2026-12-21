@@ -11,7 +11,7 @@ OUT=$(mktemp -d)
 clang++ --target=wasm32 -DGAUGE_PUBLIC -O2 -std=c++17 -nostdlib -ffreestanding -fno-exceptions -fno-rtti \
   -Wall -Wextra -Wl,--no-entry -Wl,--initial-memory=16777216 \
   -Wl,--export=g_fb,--export=g_status,--export=g_toast,--export=g_cfg,--export=g_set \
-  -Wl,--export=g_render,--export=g_blank,--export=g_splash,--export=g_sys_tap,--export=g_sys_order,--export=g_theme,--export=g_tick,--export=g_demo,--export=g_sweep,--export=g_extra,--export=g_alert,--export=g_warm,--export=g_render_warm \
+  -Wl,--export=g_render,--export=g_blank,--export=g_splash,--export=g_sys_tap,--export=g_sys_order,--export=g_theme,--export=g_tick,--export=g_demo,--export=g_sweep,--export=g_extra,--export=g_alert,--export=g_warm,--export=g_render_warm,--export=g_settings \
   -Wl,--export=__wasm_call_ctors \
   tools/preview/glue.cpp -o "$OUT/gauge.wasm"
 python3 - "$OUT/gauge.wasm" docs/screen-mockup.html <<'PY'

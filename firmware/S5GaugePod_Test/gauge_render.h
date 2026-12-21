@@ -26,6 +26,7 @@
 #include "gauge_badge.h"
 #endif
 #include "pull_sum.h"
+#include "dtc_names.h"
 
 // Keep float maths in plain IEEE order on GCC (the ESP32 toolchain would otherwise
 // fuse multiply-adds), so the car renders the same pixels as the wasm preview.
@@ -41,7 +42,8 @@ static const float C = 233.0f;
 static const float PI_F = 3.14159265f, D2R = PI_F / 180.0f, R2D = 180.0f / PI_F;
 static const float PSI_TO_INHG = 2.03602f, PSI_TO_BAR = 0.0689476f;
 
-enum Page { P_BOOST = 0, P_OVERVIEW, P_TEMPS, P_WARM, P_ENGINE, P_SYSTEM, P_GFORCE, P_PERF, P_GEARS, P_FUEL, P_HEAT, P_PULL, P_COUNT };
+enum Page { P_BOOST = 0, P_OVERVIEW, P_TEMPS, P_WARM, P_ENGINE, P_SYSTEM, P_GFORCE, P_PERF, P_GEARS, P_FUEL, P_HEAT, P_PULL, P_SETTINGS, P_COUNT };
+static const int P_CYCLE = P_SETTINGS;         // the pages you swipe through; Settings opens with a swipe up
 
 // Everything that changes the static face (from config.h on the car, sliders in the preview)
 struct Cfg {
@@ -113,6 +115,16 @@ struct Data {
   // (NOV = no estimate); warmDoneSecs / warmDoneMi: when everything got there (NOV = not yet)
   const float *warmMark = nullptr;
   float warmSecs = NOV, warmMi = NOV, warmEtaMin = NOV, warmDoneSecs = NOV, warmDoneMi = NOV;
+  // Settings page (swipe up): the menu, or the trouble codes
+  uint8_t setView = 0;                 // 0 the menu, 1 trouble codes
+  const char *setObd = "";             // the OBD row's value
+  uint8_t setObdTone = 0;              // 0 grey, 1 green (connected), 2 amber (released)
+  bool setWarm = true;                 // Warm-up page on a cold start
+  int8_t setDtcN = -1;                 // codes read (-1 = not read yet)
+  const struct SetDtc *setDtc = nullptr;
+  uint8_t setDtcState = 0;             // 0 none, 1 reading, 2 read, 3 failed, 4 clearing, 5 cleared, 6 not cleared
+  const char *setDtcMsg = "";
+  const char *setInfo = "";            // footer: Wi-Fi name, address, firmware
   const PullSum *pull = nullptr;                       // last pull (Last Pull page)
 };
 
@@ -787,10 +799,10 @@ static void gearChip(const Data &d, float x, float y, bool caption, bool tabUp =
 }
 
 static void overlays(const Data &d, int page) {
-  if (d.dotsA > 0)
-    for (int i = 0; i < P_COUNT; i++) {
-      const float step = P_COUNT > 8 ? 13.0f : 18.0f;
-      float x = C + (2 * i - (P_COUNT - 1)) * step / 2, y = C + 212;
+  if (d.dotsA > 0 && page < P_CYCLE)
+    for (int i = 0; i < P_CYCLE; i++) {
+      const float step = P_CYCLE > 8 ? 13.0f : 18.0f;
+      float x = C + (2 * i - (P_CYCLE - 1)) * step / 2, y = C + 212;
       if (i == page) disc(x, y, 3.5f, kWhite, d.dotsA);
       else arc(2.0f, 3.2f, 0, 360, kDim, d.dotsA, x, y);
     }
@@ -1429,6 +1441,98 @@ static void heatDynamic(const Cfg &, const Data &d) {
   status(d, C + 204);
 }
 
+// ================================================================ SETTINGS
+// Opened by swiping up from any page, closed by swiping down. The menu: three rows to tap (the OBD
+// link, the trouble codes, the Warm-up page on a cold start), each as wide as the circle at its height,
+// and a footer with the Wi-Fi name and the firmware. The codes view lists the engine's and gearbox's
+// trouble codes with a short name for the common ones, READ AGAIN, and HOLD TO CLEAR.
+struct SetDtc { uint16_t raw; uint8_t kind, ecu; };   // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
+static const int SET_DTC_SHOW = 4;
+static const float SR_Y[3] = {C - 80, C - 16, C + 48}, SR_H = 54;
+static inline float srHalf(int i) {
+  float dy = fabs_(SR_Y[i] - C) + SR_H / 2;
+  return sqrt_(208 * 208 - dy * dy) - 8;
+}
+static void frameBox(float x, float y, float w, float h, Col c, float lw = 1.5f) {
+  rect(x, y, w, lw, c); rect(x, y + h - lw, w, lw, c); rect(x, y, lw, h, c); rect(x + w - lw, y, lw, h, c);
+}
+// which menu row is at x, y (-1 none)
+static int settingsRow(int x, int y) {
+  for (int i = 0; i < 3; i++) if (fabs_(y - SR_Y[i]) <= SR_H / 2 + 4 && fabs_(x - C) <= srHalf(i)) return i;
+  return -1;
+}
+// the codes view's buttons: 0 READ AGAIN, 1 HOLD TO CLEAR (-1 none)
+static const float SB_Y = C + 136, SB_H = 46, SB_W = 138, SB_X[2] = {C - 74, C + 74};
+static int settingsButton(int x, int y) {
+  for (int i = 0; i < 2; i++) if (fabs_(y - SB_Y) <= SB_H / 2 + 6 && fabs_(x - SB_X[i]) <= SB_W / 2 + 4) return i;
+  return -1;
+}
+static void settingsStatic(const Cfg &) { face(); }
+static void settingsMenu(const Data &d) {
+  label(C20, "SETTINGS", C, C - 140, kLabel);
+  const char *names[3] = {"OBD", "TROUBLE CODES", "WARM UP PAGE"};
+  char n[8];
+  const char *vals[3] = {d.setObd, "", d.setWarm ? "ON" : "OFF"};
+  Col cols[3] = {d.setObdTone == 1 ? kGreen : d.setObdTone == 2 ? kAmber : kGrey, kGrey, d.setWarm ? kGreen : kGrey};
+  if (d.setDtcState == 1 || d.setDtcState == 4) vals[1] = "...";
+  else if (d.setDtcN < 0) vals[1] = "READ";
+  else if (d.setDtcN == 0) { vals[1] = "NONE"; cols[1] = kGreen; }
+  else { fmt(n, (float)d.setDtcN, 0); vals[1] = n; cols[1] = kAmber; }
+  for (int i = 0; i < 3; i++) {
+    float h = srHalf(i), y = SR_Y[i];
+    frameBox(C - h, y - SR_H / 2, 2 * h, SR_H, kFaint);
+    text(C20, names[i], C - h + 18, y, kLabel, -1, 1.2f);
+    text(C20, vals[i], C + h - 18, y, cols[i], 1, 1.2f);
+  }
+  if (d.setInfo && *d.setInfo) text(C16, d.setInfo, C, C + 110, kGrey, 0, 1.0f);
+  label(C13, "SWIPE DOWN TO CLOSE", C, C + 140, kDim);
+}
+static void settingsCodes(const Data &d) {
+  char s[64], c[8];
+  label(C20, "TROUBLE CODES", C, C - 168, kLabel);
+  Col tone = kGrey; s[0] = 0;
+  auto up = [](char *o, const char *i, int n) { int k = 0; for (; i[k] && k < n - 1; k++) o[k] = (i[k] >= 'a' && i[k] <= 'z') ? (char)(i[k] - 32) : i[k]; o[k] = 0; };
+  char msg[40]; up(msg, d.setDtcMsg ? d.setDtcMsg : "", sizeof(msg));
+  switch (d.setDtcState) {
+    case 1: cat(s, "READING ENGINE AND GEARBOX"); break;
+    case 3: cat(s, "NOT READ: ", msg); tone = kAmber; break;
+    case 4: cat(s, "CLEARING"); break;
+    case 5: cat(s, "CLEARED"); tone = kGreen; break;
+    case 6: cat(s, "NOT CLEARED: ", msg); tone = kAmber; break;
+    case 2:
+      if (d.setDtcN == 0) { cat(s, "ENGINE AND GEARBOX: NO CODES"); tone = kGreen; }
+      else { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " CODE" : " CODES", " IN ENGINE AND GEARBOX"); }
+      break;
+    default: cat(s, "TAP READ AGAIN");
+  }
+  text(C16, s, C, C - 140, tone, 0, 1.0f);
+  if (d.setDtc && d.setDtcN > 0 && d.setDtcState != 1 && d.setDtcState != 4) {
+    static const char *kinds[3] = {"STORED", "PENDING", "PERMANENT"};
+    int show = d.setDtcN < SET_DTC_SHOW ? d.setDtcN : SET_DTC_SHOW;
+    for (int i = 0; i < show; i++) {
+      const SetDtc &e = d.setDtc[i];
+      float y = C - 102 + i * 54;
+      dtcn::text(e.raw, c);
+      text(C24, c, C - 148, y, e.kind == 1 ? kAmber : kWhite, -1, 1.0f);
+      cat(s, kinds[e.kind < 3 ? e.kind : 0], e.ecu ? " \302\267 GEARBOX" : " \302\267 ENGINE");
+      text(C13, s, C + 148, y, kGrey, 1, 1.0f);
+      const char *nm = dtcn::name(e.raw);
+      text(C16, nm ? nm : (c[0] == 'P' && c[1] == '0') ? "NOT IN THE LIST" : "MAKER CODE: SEE THE PHONE PAGE", C - 148, y + 22, kGrey, -1, 1.0f);
+    }
+    if (d.setDtcN > show) { fmt(c, (float)(d.setDtcN - show), 0); cat(s, "+", c, " MORE ON THE PHONE PAGE"); text(C13, s, C, C + 100, kGrey, 0, 1.0f); }
+  }
+  const char *bl[2] = {"READ AGAIN", "HOLD TO CLEAR"};
+  for (int i = 0; i < 2; i++) {
+    Col c2 = i ? kRed : kSilver;
+    frameBox(SB_X[i] - SB_W / 2, SB_Y - SB_H / 2, SB_W, SB_H, i ? kRed : kFaint, i ? 2.0f : 1.5f);
+    text(C13, bl[i], SB_X[i], SB_Y, c2, 0, 1.2f);
+  }
+  label(C13, "SWIPE DOWN TO GO BACK", C, C + 184, kDim);
+}
+static void settingsDynamic(const Cfg &, const Data &d) {
+  if (d.setView == 1) settingsCodes(d); else settingsMenu(d);
+}
+
 // ================================================================ LAST PULL
 // The most recent pull at a glance: peak boost, then what else happened during it, and at
 // the bottom how the boost compared with this car's usual boost at the same RPM.
@@ -1596,6 +1700,7 @@ static void renderStatic(int page, const Cfg &k) {
     case P_OVERVIEW: overviewStatic(k); break;
     case P_TEMPS:  tempsStatic(k);  break;
     case P_WARM:   warmStatic(k);   break;
+    case P_SETTINGS: settingsStatic(k); break;
     case P_ENGINE: engineStatic(k); break;
     case P_GFORCE: gforceStatic(k); break;
     case P_PERF:   perfStatic(k);   break;
@@ -1615,6 +1720,7 @@ static void renderDynamic(int page, const Cfg &k, const Data &d, float nowMs) {
     case P_OVERVIEW: overviewDynamic(k, d);     break;
     case P_TEMPS:  tempsDynamic(k, d);          break;
     case P_WARM:   warmDynamic(k, d);           break;
+    case P_SETTINGS: settingsDynamic(k, d);     break;
     case P_ENGINE: engineDynamic(k, d, nowMs);  break;
     case P_GFORCE: gforceDynamic(k, d);         break;
     case P_PERF:   perfDynamic(k, d);           break;

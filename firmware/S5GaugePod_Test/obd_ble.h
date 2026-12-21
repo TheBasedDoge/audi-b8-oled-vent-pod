@@ -174,6 +174,9 @@ static inline char transMode() {
 
 static volatile State state = S_OFF;
 static volatile bool  enabled = true;
+// The pod's Settings page: let go of the adapter so a phone app can use it, until reconnected there
+// or the next power-on (not saved, unlike the web page's OBD on / off)
+static volatile bool  released = false;
 static volatile float injRpm = 0;            // RPM when the injector pulse width was read (0 = not known)
 static volatile float senderPsi = -99;         // the analog sender's boost (set by the main loop; -99 = none): on boost the moment you are
 static volatile bool  mapFast = false;          // boost is coming from OBD (no sender): manifold pressure as often as possible
@@ -916,6 +919,79 @@ static void runSelfTests() {
   selfBusy = false;
 }
 
+// ---------------------------------------------------------------- trouble codes
+// The pod's Settings page and the web page: read the codes (Mode 03 stored, 07 pending, 0A permanent)
+// from the engine (7E0) and the gearbox (7E1), and clear them (Mode 04 to every OBD module, 7DF).
+// Clearing also resets the readiness monitors (an emissions inspection needs them to run again), and
+// is only sent with the car stopped and the engine off (checked by the caller and again here).
+struct Dtc { uint16_t raw; uint8_t kind, ecu; };       // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
+enum DtcState : uint8_t { D_NONE, D_READING, D_READ, D_FAIL, D_CLEARING, D_CLEARED, D_CLEARFAIL };
+static const int DTC_MAX = 24;
+static Dtc dtcTab[DTC_MAX];
+static volatile int dtcN = 0;
+static volatile uint8_t dtcState = D_NONE;
+static volatile uint8_t dtcReq = 0;                   // 1 read, 2 clear (then read again)
+static volatile uint32_t dtcAt = 0;                   // millis() of the last read
+static volatile uint16_t dtcSeq = 0;                  // bumped on every change
+static char dtcMsg[64] = "";
+static portMUX_TYPE dtcMux = portMUX_INITIALIZER_UNLOCKED;
+static void dtcSet(uint8_t st, const char *msg) {
+  portENTER_CRITICAL(&dtcMux); dtcState = st; strlcpy(dtcMsg, msg, sizeof(dtcMsg)); dtcSeq = dtcSeq + 1; portEXIT_CRITICAL(&dtcMux);
+}
+static void readDtcs() {
+  dtcSet(D_READING, "reading");
+  static const uint16_t ecus[2] = {0x7E0, 0x7E1};
+  static const char *modes[3] = {"03", "07", "0A"};
+  Dtc tmp[DTC_MAX]; int n = 0, answered = 0;
+  char r[400];
+  bool v = verbose; verbose = true;
+  for (int e = 0; e < 2; e++) {
+    setTarget(ecus[e]);
+    for (int m = 0; m < 3; m++) {
+      uint16_t raw[16];
+      int k = request(modes[m], r, sizeof(r), 2500) ? obdp::parseDtcs(r, (uint8_t)strtol(modes[m], nullptr, 16), raw, 16) : -1;
+      if (k >= 0) answered++;
+      for (int i = 0; i < k && n < DTC_MAX; i++) {
+        bool dup = false;                              // a code both stored and permanent: shown once, as stored
+        for (int j = 0; j < n; j++) if (tmp[j].raw == raw[i] && tmp[j].ecu == e) dup = true;
+        if (!dup) tmp[n++] = {raw[i], (uint8_t)m, (uint8_t)e};
+      }
+    }
+  }
+  restoreTarget();
+  verbose = v;
+  portENTER_CRITICAL(&dtcMux);
+  memcpy(dtcTab, tmp, sizeof(Dtc) * n); dtcN = n; dtcAt = millis();
+  portEXIT_CRITICAL(&dtcMux);
+  if (!answered) { dtcSet(D_FAIL, "the car didn't answer"); logf(true, "trouble codes: no answer"); return; }
+  char m[64]; snprintf(m, sizeof(m), n ? "%d code%s" : "no codes", n, n == 1 ? "" : "s");
+  dtcSet(D_READ, m);
+  logf(true, "trouble codes: %s", m);
+}
+static void clearDtcs() {
+  if ((fresh(F_KMH, 3000) && val[F_KMH] > 3) || (fresh(F_RPM, 3000) && val[F_RPM] > 300)) {
+    dtcSet(D_CLEARFAIL, "engine running or moving"); return;
+  }
+  dtcSet(D_CLEARING, "clearing");
+  char r[200];
+  bool v = verbose; verbose = true;
+  request("ATSH7DF", r, sizeof(r), 1000);              // every OBD module
+  if (craSet) { request("ATCRA", r, sizeof(r), 1000); craSet = false; }
+  bool ok = request("04", r, sizeof(r), 5000) && obdp::clearOk(r);
+  restoreTarget();
+  verbose = v;
+  logf(true, "trouble codes: clear %s (%s)", ok ? "done" : "refused", r);
+  if (!ok) { dtcSet(D_CLEARFAIL, strstr(r, "7F") ? "the car refused" : "no answer"); return; }
+  dtcSet(D_CLEARED, "cleared");
+  vTaskDelay(pdMS_TO_TICKS(1500));                     // then read them again
+  readDtcs();
+}
+static void serviceDtcs() {
+  uint8_t q = dtcReq; if (!q) return;
+  dtcReq = 0;
+  if (q == 1) readDtcs(); else if (q == 2) clearDtcs();
+}
+
 // What the console may send while the car is moving: reading only. Anything that changes the car or
 // the adapter (clear codes 04, sessions 10, ECU reset 11, writes 2E, actuator tests 2F, routines 31,
 // and AT settings, which stay set and can stop the polling) waits until it's stopped. Speed not
@@ -1120,10 +1196,11 @@ static void pollLoop() {
   speedInFast = obdp::supported(supportedMask, 0x0D);
   int speedMiss = 0;
   for (;;) {
-    if (!enabled || !client->isConnected() || linkLost) return;
+    if (!enabled || released || !client->isConnected() || linkLost) return;
     if (verbose && (int32_t)(millis() - quietAt) > 0) verbose = false;
     serviceConsole();
     if (selfReq) { selfReq = false; runSelfTests(); }
+    serviceDtcs();
     if (scanService()) { fails = 0; continue; }     // the identifier finder has the adapter
     // fast group: RPM and road speed together every cycle (about 11 a second, and from the same
     // moment, which the gear needs). The throttle plate is in the slow list: on the 3.0T it
@@ -1266,7 +1343,10 @@ static void task(void *) {
   NimBLEDevice::setSecurityAuth(true, false, true);   // bonding, no PIN, secure connections (as the S2000)
   rxSem = xSemaphoreCreateBinary();
   for (;;) {
-    if (!enabled) { state = S_OFF; if (client && client->isConnected()) client->disconnect(); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+    if (!enabled || released) {
+      if (state != S_OFF && released) logf(true, "released from the pod's Settings page: adapter free for a phone");
+      state = S_OFF; if (client && client->isConnected()) client->disconnect(); vTaskDelay(pdMS_TO_TICKS(500)); continue;
+    }
     if (linkLost && client && !client->isConnected()) { linkLost = false; logf(true, "adapter disconnected"); vTaskDelay(pdMS_TO_TICKS(1000)); }
     if (!client || !client->isConnected()) {
       if (!connectAdapter()) { vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
@@ -1290,7 +1370,11 @@ static void task(void *) {
       }
       if (state != S_NOCAR) logf(true, "car not answering (ignition off?) - retrying");
       state = S_NOCAR; strlcpy(lastMsg, "adapter connected, car not answering (ignition off?)", sizeof(lastMsg));
-      for (int i = 0; i < 20 && client->isConnected(); i++) { serviceConsole(); vTaskDelay(pdMS_TO_TICKS(100)); }
+      for (int i = 0; i < 20 && client->isConnected(); i++) {
+        serviceConsole();
+        if (dtcReq) { dtcReq = 0; dtcSet(D_FAIL, "the car isn't answering"); }
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
       continue;
     }
     lastMsg[0] = 0;

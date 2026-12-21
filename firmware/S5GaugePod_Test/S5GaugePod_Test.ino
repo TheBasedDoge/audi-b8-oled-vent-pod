@@ -16,7 +16,8 @@
 //    3. Sensor: ADS1115 sampling in its own task (~500 Hz), key-on zero (atmosphere) captured
 //       and saved to flash; OBD manifold pressure stands in if the sender fails
 //    4. Touch: hold 1 s = reset peak (System page: tap a small item to make it the big one),
-//       hold 3 s = re-zero (ENGINE OFF only), swipe = page
+//       hold 3 s = re-zero (ENGINE OFF only), swipe left / right = page,
+//       swipe up = Settings (OBD release, trouble codes)
 //    5. Dimming: follows the dash dimmer via the lighting wire on GPIO1
 //    6. OBD over a Veepeak BLE adapter (obd_ble.h), warnings and pull summaries (watch.h),
 //       performance timers (perf.h), G-meter (imu.h), drive logs (logger.h), health trends
@@ -126,6 +127,11 @@ wu::AutoPage      gWarmAuto;                   // to the Warm-up page on a cold 
 int               userPage = 0;                // the page you chose last (where the pod comes back to)
 bool              gWarmUserMoved = false;      // you changed page yourself (since power-on, or since the pod went to Warm-up)
 static float      warmMarks[5];                // oil, coolant, clutch oil, gearbox oil, diff (from the settings)
+// Settings page (swipe up from any page): where it was opened from, which view, the last touch
+static int        setFrom = 0;
+static bool       setFromAuto = false;
+static uint8_t    setView = 0;                 // 0 the menu, 1 trouble codes
+static uint32_t   setTouchAt = 0, dtcAskAt = 0;
 static void warmMarksLoad() {
   warmMarks[0] = S.warmOilF; warmMarks[1] = S.warmCltF; warmMarks[2] = S.warmClutchF; warmMarks[3] = S.warmGbxF; warmMarks[4] = S.warmDiffF;
 }
@@ -244,7 +250,7 @@ uint16_t         *stage = nullptr;
 bool     needFull = true;                   // next frame redraws and sends the whole screen
 bool     fastLog = false;                   // serial 'f': log every 20 ms
 QueueHandle_t touchQ;
-struct TouchEv { uint8_t type; int16_t x, y; };   // 1 tap, 2 long press, 3 next page, 4 previous page, 5 hold (reset)
+struct TouchEv { uint8_t type; int16_t x, y; };   // 1 tap, 2 long press, 3 next page, 4 previous page, 5 hold (reset), 6 swipe up, 7 swipe down
 int      page = START_PAGE;
 uint32_t pageAt = 0, toastAt = 0, readyAt = 0, toastMs = 1200;   // millis() of last page change / toast / end of sweep
 char     toastMsg[32] = "";
@@ -489,7 +495,7 @@ static void touchTask(void *) {
       if (!longFired && !holdFired) {
         TouchEv e{0, (int16_t)sx, (int16_t)sy};
         if (abs(dx) > SWIPE_PX && abs(dx) >= abs(dy)) e.type = dx < 0 ? 3 : 4;        // swipe left = next
-        else if (abs(dy) > SWIPE_PX && abs(dy) > abs(dx)) e.type = dy < 0 ? 3 : 4;   // swipe up = next
+        else if (abs(dy) > SWIPE_PX && abs(dy) > abs(dx)) e.type = dy < 0 ? 6 : 7;   // swipe up = Settings, down = close it
         else if (!moved) e.type = 1;
         if (e.type) xQueueSend(touchQ, &e, 0);
       }
@@ -770,10 +776,66 @@ static void toast(const char *msg, uint32_t ms = 1200) {
   toastAt = millis(); toastMs = ms;
 }
 
+// ---- Settings page: open / close, and what its rows and buttons do
+static void openSettings() {
+  if (page == gr::P_SETTINGS) return;
+  setFrom = page; setFromAuto = autoPaged; setView = 0; setTouchAt = millis();
+  page = gr::P_SETTINGS; autoPaged = true;               // not remembered for the next start
+  Serial.println(F("[settings] open"));
+}
+static void closeSettings() {
+  if (page != gr::P_SETTINGS) return;
+  page = (setFrom >= 0 && setFrom < gr::P_CYCLE) ? setFrom : userPage;
+  autoPaged = setFromAuto;
+  Serial.println(F("[settings] closed"));
+}
+static void dtcRead() {
+  if (obd::released) { obd::dtcSet(obd::D_FAIL, "OBD is released"); return; }
+  if (obd::state != obd::S_RUN) { obd::dtcSet(obd::D_FAIL, "OBD not connected"); return; }
+  obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1;
+}
+static void dtcClear() {
+  if (obd::state != obd::S_RUN || obd::released) { toast("OBD NOT CONNECTED", 2500); return; }
+  if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { toast("STOP THE CAR TO CLEAR", 2500); return; }
+  if (!obd::fresh(obd::F_RPM, 3000) || obd::val[obd::F_RPM] > 300) { toast("ENGINE OFF TO CLEAR", 2500); return; }
+  obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
+  toast("CLEARING CODES", 2000);
+  Serial.println(F("[settings] clearing trouble codes"));
+}
+// (type, x, y rather than a TouchEv: the Arduino build puts its prototype above that struct)
+static void settingsTouch(uint8_t type, int x, int y) {
+  struct { uint8_t type; int x, y; } ev = {type, x, y};
+  setTouchAt = millis();
+  if (ev.type == 7) { if (setView == 1) setView = 0; else closeSettings(); return; }      // swipe down: back
+  if (ev.type == 3 || ev.type == 4) { closeSettings(); return; }                          // sideways: close
+  if (setView == 0 && ev.type == 1) {
+    int r = gr::settingsRow(ev.x, ev.y);
+    if (r == 0) {
+      obd::released = !obd::released;
+      toast(obd::released ? "OBD RELEASED FOR YOUR PHONE" : "OBD RECONNECTING", 2500);
+      Serial.printf("[settings] OBD %s\n", obd::released ? "released" : "reconnecting");
+    } else if (r == 1) {
+      setView = 1;
+      uint8_t st = obd::dtcState;
+      if (st != obd::D_READING && st != obd::D_CLEARING && (st == obd::D_NONE || millis() - obd::dtcAt > 30000)) dtcRead();
+    } else if (r == 2) {
+      S.autoWarm = !S.autoWarm; settingsSave(prefs);
+      Serial.printf("[settings] Warm-up page on a cold start: %s\n", S.autoWarm ? "on" : "off");
+    }
+  } else if (setView == 1) {
+    int b = gr::settingsButton(ev.x, ev.y);
+    bool busy = obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING;
+    if (ev.type == 1 && b == 0 && !busy) dtcRead();
+    else if (ev.type == 1 && b == 1) toast("HOLD 3 S TO CLEAR", 2000);
+    else if (ev.type == 5 && b == 1) toast("KEEP HOLDING TO CLEAR", 2000);
+    else if (ev.type == 2 && b == 1 && !busy) dtcClear();
+  }
+}
+
 // byUser: a swipe / key (remembered for next start). Otherwise the pod moved it (a warning or
 // the pull summary) and it goes back afterwards.
 static void setPage(int p, bool byUser = true) {
-  page = (p + gr::P_COUNT) % gr::P_COUNT;
+  page = (p + gr::P_CYCLE) % gr::P_CYCLE;
   pageAt = millis();
   autoPaged = !byUser;
   if (byUser) { prefs.putInt("page", page); userPage = page; gWarmUserMoved = true; alertFrom = -1; pullFrom = -1; pullUntil = 0; launchFrom = -1; }
@@ -1203,6 +1265,28 @@ static void renderFrame(uint32_t now) {
     // in drive logs as the screen and the log dropping to 2.5 updates a second for 6 s).
     if (el < ALERT_POP_MS) { d.alertBig = 1.0f; d.alertPulse = 0.0f; }
   }
+  if (page == gr::P_SETTINGS) {                      // Settings page
+    static gr::SetDtc codes[gr::SET_DTC_SHOW];
+    static char msg[64], info[64];
+    d.setView = setView;
+    int st = obd::state;
+    if (obd::released) { d.setObd = "RELEASED"; d.setObdTone = 2; }
+    else if (st == obd::S_RUN) { d.setObd = "CONNECTED"; d.setObdTone = 1; }
+    else if (st == obd::S_NOCAR) { d.setObd = "NO CAR"; d.setObdTone = 0; }
+    else if (st == obd::S_OFF) { d.setObd = "OFF"; d.setObdTone = 0; }
+    else { d.setObd = "SEARCHING"; d.setObdTone = 0; }
+    d.setWarm = S.autoWarm;
+    portENTER_CRITICAL(&obd::dtcMux);
+    int n = obd::dtcN;
+    for (int i = 0; i < n && i < gr::SET_DTC_SHOW; i++) codes[i] = {obd::dtcTab[i].raw, obd::dtcTab[i].kind, obd::dtcTab[i].ecu};
+    d.setDtcState = obd::dtcState;
+    strlcpy(msg, obd::dtcMsg, sizeof(msg));
+    portEXIT_CRITICAL(&obd::dtcMux);
+    d.setDtcN = (d.setDtcState == obd::D_NONE || (d.setDtcState == obd::D_FAIL && !obd::dtcAt)) ? -1 : n;
+    d.setDtc = codes; d.setDtcMsg = msg;
+    snprintf(info, sizeof(info), "WI-FI %s \302\267 FIRMWARE %s", S.wifiOn ? S.apSsid : "OFF", FW_VERSION);
+    d.setInfo = info;
+  }
   if (!demo) {
     d.coldOilF = gColdOilF;
     warmMarksLoad();
@@ -1358,6 +1442,10 @@ static void renderFrame(uint32_t now) {
     if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
   }
   if (d.toastA > 0) mix(d.toast, strlen(d.toast));
+  if (page == gr::P_SETTINGS) {                      // Settings: its view, the OBD row, the codes
+    int sv[] = {d.setView, d.setObdTone, (int)strlen(d.setObd), d.setWarm, d.setDtcN, d.setDtcState, (int)obd::dtcSeq};
+    mix(sv, sizeof(sv));
+  }
   if (live && page == gr::P_WARM) {                  // the Warm-up page's clock, miles and estimate
     float wv[] = {gr::has(d.warmSecs) ? floorf(d.warmSecs) : -1, gr::has(d.warmMi) ? roundf(d.warmMi * 10) : -1,
                   d.warmEtaMin, d.warmDoneSecs, d.warmDoneMi};
@@ -1414,7 +1502,7 @@ static void benchProfile() {
   for (int p = 0; p < NP; p++) faces[p] = pageFace(0, p);
   setTheme(false); setShift(0, 0); target(tmp);
   T("restore whole face (434 KB copy)", 5, [&](int) { beginFrame(faces[P_BOOST], true); tracking = false; });
-  static const char *names[gr::P_COUNT] = {"Boost", "Overview", "Temps", "Warm-up", "Engine", "System", "G-force", "Perf", "Gears", "Fuel", "Heat", "Last pull"};
+  static const char *names[gr::P_COUNT] = {"Boost", "Overview", "Temps", "Warm-up", "Engine", "System", "G-force", "Perf", "Gears", "Fuel", "Heat", "Last pull", "Settings"};
   for (int p = 0; p < NP; p++) {
     char n[40]; snprintf(n, sizeof(n), "%s frame (restore + draw)", names[p]);
     beginFrame(faces[p], true); tracking = false;
@@ -1811,10 +1899,10 @@ void setup() {
   page = prefs.getInt("page", START_PAGE);
   // 1.2 put the Warm-up page after Temps: a page saved by an older build from Engine on moves up one
   if (prefs.getUChar("pagev", 1) < 2) {
-    if (page >= gr::P_WARM && page < gr::P_COUNT - 1) { page++; prefs.putInt("page", page); }
+    if (page >= gr::P_WARM && page <= 10) { page++; prefs.putInt("page", page); }   // 10: the old Last Pull
     prefs.putUChar("pagev", 2);
   }
-  if (page < 0 || page >= gr::P_COUNT) page = START_PAGE;
+  if (page < 0 || page >= gr::P_CYCLE) page = START_PAGE;
   userPage = page;
 #if LIGHT_SENSE_ENABLED
   analogSetPinAttenuation(PIN_LIGHT_SENSE, ADC_11db);
@@ -1877,7 +1965,7 @@ void loop() {
     else if (c == 'z') { if (requestRezero()) Serial.println(F("[cmd] re-zero")); }
     else if (c == 'd') { if (hasADS) { gDemo = !gDemo; Serial.printf("[cmd] demo %s\n", gDemo ? "ON" : "OFF"); } }
     else if (c == 's') i2cScan();
-    else if (c >= '1' && c <= '0' + gr::P_COUNT) setPage(c - '1');
+    else if (c >= '1' && c <= '0' + gr::P_CYCLE) setPage(c - '1');
     else if (c == 'n') setPage(page + 1);
     else if (c == 'l') { forceNight = !forceNight; Serial.printf("[cmd] night face %s\n", forceNight ? "forced ON" : "follows headlights"); }
     else if (c == 'f') { fastLog = !fastLog; Serial.printf("[cmd] fast log %s\n", fastLog ? "ON (50 Hz)" : "OFF"); }
@@ -1889,9 +1977,13 @@ void loop() {
 
   STAGE(2);
   // ---- touch gestures from touchTask: hold 1 s = peak reset, tap = System item to top or
-  //      dismiss a warning, hold 3 s = re-zero, swipe left/up = next page, right/down = previous
+  //      dismiss a warning, hold 3 s = re-zero, swipe left = next page, right = previous,
+  //      up = Settings (its own touches: settingsTouch)
   TouchEv ev;
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
+    if (page == gr::P_SETTINGS) { settingsTouch(ev.type, ev.x, ev.y); continue; }   // (no re-zero or peak reset from there)
+    if (ev.type == 6) { openSettings(); continue; }                 // swipe up: Settings
+    if (ev.type == 7) continue;
     if (ev.type == 2 && page == gr::P_GFORCE) { gReqGLevel = true; toast("LEVELLING - HOLD STILL"); Serial.println(F("[touch] long press -> G-meter re-level")); }
     else if (ev.type == 2) { toast(requestRezero() ? "RE-ZERO" : "STOP ENGINE TO ZERO", 2500); Serial.println(F("[touch] long press -> re-zero")); }
     else if (ev.type == 3 || ev.type == 4) { setPage(page + (ev.type == 3 ? 1 : -1)); Serial.printf("[touch] swipe -> page %d\n", page); }
@@ -1920,6 +2012,13 @@ void loop() {
     }
   }
   STAGE(3);
+  // ---- Settings: back to your page after a minute untouched (not while codes are being read or
+  //      cleared), and a code request the car never answered gives up after 25 s
+  {
+    bool busy = obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING;
+    if (page == gr::P_SETTINGS && !busy && now - setTouchAt > 60000) closeSettings();
+    if (busy && dtcAskAt && now - dtcAskAt > 25000) { obd::dtcReq = 0; obd::dtcSet(obd::D_FAIL, "no answer"); dtcAskAt = 0; }
+  }
   // ---- requests from the web UI (it runs on another core)
   if (web::reqPeak)   { web::reqPeak = false; resetPeak(); }
   if (web::reqRezero) { web::reqRezero = false; toast(requestRezero() ? "RE-ZERO" : "STOP ENGINE TO ZERO", 2500); }
