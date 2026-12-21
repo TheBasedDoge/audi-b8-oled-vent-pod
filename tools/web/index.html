@@ -372,7 +372,7 @@ section[hidden] { display: none; }
     <div class="console"><input id="cmd" maxlength="40" placeholder="ATRV" aria-label="ELM327 command"><button id="b-send">Send</button></div>
     <pre class="reply" id="reply"></pre>
     <h2>Trouble codes</h2>
-    <p class="note">Stored, pending and permanent codes from the engine and the gearbox (standard OBD, the same as a phone app reads). The pod's Settings page (swipe up) shows them too. Clearing needs the car stopped and the engine off with the ignition on. It also resets the readiness monitors, so an emissions inspection would have to wait for them to run again.</p>
+    <p class="note">Stored, pending and permanent codes from the engine and the gearbox (standard OBD, the same as a phone app reads). The pod's Settings page (swipe up) shows them too. Clearing needs the car stopped (the engine can be running), and the codes are read again afterwards to check it worked. It also resets the readiness monitors, so an emissions inspection would have to wait for them to run again.</p>
     <div class="row"><button id="b-dtc">Read codes</button><button id="b-dtcclr">Clear codes</button></div>
     <p class="note" id="dtc-status"></p>
     <div id="dtc-list"></div>
@@ -1012,13 +1012,26 @@ section[hidden] { display: none; }
 
   // ---------------------------------------------------------- trouble codes
   const DTC_KIND = ["Stored", "Pending", "Permanent"], DTC_ECU = ["Engine", "Gearbox"];
+  let dtcClearing = false;
   async function loadDtc() {
     let d; try { d = await get("/api/dtc"); } catch (e) { return; }
-    const busy = d.state === "reading" || d.state === "clearing";
+    const busy = d.state === "reading" || d.state === "clearing" || d.state === "checking";
     $("b-dtc").disabled = $("b-dtcclr").disabled = busy;
-    $("dtc-status").textContent = busy ? (d.state === "reading" ? "Reading the codes…" : "Clearing…") :
-      d.state === "failed" ? "Not read: " + d.msg + "." : d.state === "notcleared" ? "Not cleared: " + d.msg + "." :
-      d.age == null ? "" : (d.codes.length ? `${d.codes.length} code${d.codes.length > 1 ? "s" : ""}` : "No codes") + `, read ${d.age < 90 ? d.age + " s" : Math.round(d.age / 60) + " min"} ago.`;
+    const ago = d.age == null ? "" : `, read ${d.age < 90 ? d.age + " s" : Math.round(d.age / 60) + " min"} ago.`;
+    const left = d.codes.filter(c => c.kind !== 2).length, perm = d.codes.length - left;
+    $("dtc-status").textContent = busy ? ({ reading: "Reading the codes…", clearing: "Clearing…", checking: "Cleared; reading them again to check…" })[d.state] :
+      d.state === "failed" ? "Not read: " + d.msg + "." : d.state === "notcleared" ? "Not cleared: " + d.msg + ". Nothing was changed." :
+      d.state === "cleared" ? (perm ? `Cleared and checked. ${perm} permanent code${perm > 1 ? "s stay" : " stays"} until the car's own test passes.` : "Cleared and checked: no codes left.") :
+      d.state === "cameback" ? `Cleared, but ${left} code${left > 1 ? "s" : ""} came straight back: the fault is still there.` :
+      d.state === "unchecked" ? "Cleared, but the check read got no answer: read them again." :
+      d.age == null ? "" : (d.codes.length ? `${d.codes.length} code${d.codes.length > 1 ? "s" : ""}` : "No codes") + ago;
+    if (dtcClearing && !busy) {
+      dtcClearing = false;
+      if (d.state === "cleared") toast(perm ? "Cleared (permanent codes stay)" : "Codes cleared and checked");
+      else if (d.state === "cameback") toast("Cleared, but codes came back");
+      else if (d.state === "notcleared") toast("Not cleared: " + d.msg);
+      else if (d.state === "unchecked") toast("Cleared, not checked");
+    }
     $("dtc-list").innerHTML = !busy && d.codes.length ? `<div class="cwrap"><table class="cands"><thead><tr><th>Code</th><th>What it is</th><th>Kind</th><th>Module</th></tr></thead><tbody>` +
       d.codes.map(c => `<tr><td><b>${esc(c.code)}</b></td><td>${c.name ? esc(c.name.charAt(0) + c.name.slice(1).toLowerCase()) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi"}</td><td>${DTC_KIND[c.kind] || ""}</td><td>${DTC_ECU[c.ecu] || ""}</td></tr>`).join("") +
       "</tbody></table></div>" : "";
@@ -1026,8 +1039,8 @@ section[hidden] { display: none; }
   }
   $("b-dtc").onclick = async () => { const r = await post("/api/dtc", { do: "read" }); if (!r.ok) { toast(r.error || "Not started"); return; } setTimeout(loadDtc, 300); };
   $("b-dtcclr").onclick = async () => {
-    if (!confirm("Clear the trouble codes in the engine and gearbox? This also resets the readiness monitors.")) return;
-    const r = await post("/api/dtc", { do: "clear" }); if (!r.ok) { toast(r.error || "Not cleared"); return; } setTimeout(loadDtc, 300);
+    if (!confirm("Clear the trouble codes in the engine and gearbox? This also resets the readiness monitors. (The car must be stopped; the engine can be running.)")) return;
+    const r = await post("/api/dtc", { do: "clear" }); if (!r.ok) { toast(r.error || "Not cleared"); return; } dtcClearing = true; setTimeout(loadDtc, 300);
   };
 
   // ---------------------------------------------------------- health trends

@@ -130,7 +130,7 @@ static float      warmMarks[5];                // oil, coolant, clutch oil, gear
 // Settings page (swipe up from any page): where it was opened from, which view, the last touch
 static int        setFrom = 0;
 static bool       setFromAuto = false;
-static uint8_t    setView = 0;                 // 0 the menu, 1 trouble codes
+static uint8_t    setView = 0;                 // 0 the menu, 1 trouble codes, 2 clear: are you sure, 3 clear: the result
 static uint32_t   setTouchAt = 0, dtcAskAt = 0;
 static void warmMarksLoad() {
   warmMarks[0] = S.warmOilF; warmMarks[1] = S.warmCltF; warmMarks[2] = S.warmClutchF; warmMarks[3] = S.warmGbxF; warmMarks[4] = S.warmDiffF;
@@ -794,19 +794,19 @@ static void dtcRead() {
   if (obd::state != obd::S_RUN) { obd::dtcSet(obd::D_FAIL, "OBD not connected"); return; }
   obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1;
 }
-static void dtcClear() {
-  if (obd::state != obd::S_RUN || obd::released) { toast("OBD NOT CONNECTED", 2500); return; }
-  if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { toast("STOP THE CAR TO CLEAR", 2500); return; }
-  if (!obd::fresh(obd::F_RPM, 3000) || obd::val[obd::F_RPM] > 300) { toast("ENGINE OFF TO CLEAR", 2500); return; }
+// Engine running is fine (Mode 04 is accepted with it running on this car); moving isn't.
+static bool dtcClear() {
+  if (obd::state != obd::S_RUN || obd::released) { toast("OBD NOT CONNECTED", 2500); return false; }
+  if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { toast("STOP THE CAR TO CLEAR", 2500); return false; }
   obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
-  toast("CLEARING CODES", 2000);
   Serial.println(F("[settings] clearing trouble codes"));
+  return true;
 }
 // (type, x, y rather than a TouchEv: the Arduino build puts its prototype above that struct)
 static void settingsTouch(uint8_t type, int x, int y) {
   struct { uint8_t type; int x, y; } ev = {type, x, y};
   setTouchAt = millis();
-  if (ev.type == 7) { if (setView == 1) setView = 0; else closeSettings(); return; }      // swipe down: back
+  if (ev.type == 7) { if (setView >= 1) setView = setView == 1 ? 0 : 1; else closeSettings(); return; }   // swipe down: back
   if (ev.type == 3 || ev.type == 4) { closeSettings(); return; }                          // sideways: close
   if (setView == 0 && ev.type == 1) {
     int r = gr::settingsRow(ev.x, ev.y);
@@ -817,18 +817,23 @@ static void settingsTouch(uint8_t type, int x, int y) {
     } else if (r == 1) {
       setView = 1;
       uint8_t st = obd::dtcState;
-      if (st != obd::D_READING && st != obd::D_CLEARING && (st == obd::D_NONE || millis() - obd::dtcAt > 30000)) dtcRead();
+      if (!obd::dtcBusy(st) && (st == obd::D_NONE || millis() - obd::dtcAt > 30000)) dtcRead();
     } else if (r == 2) {
       S.autoWarm = !S.autoWarm; settingsSave(prefs);
       Serial.printf("[settings] Warm-up page on a cold start: %s\n", S.autoWarm ? "on" : "off");
     }
-  } else if (setView == 1) {
+  } else if (ev.type == 1) {
     int b = gr::settingsButton(ev.x, ev.y);
-    bool busy = obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING;
-    if (ev.type == 1 && b == 0 && !busy) dtcRead();
-    else if (ev.type == 1 && b == 1) toast("HOLD 3 S TO CLEAR", 2000);
-    else if (ev.type == 5 && b == 1) toast("KEEP HOLDING TO CLEAR", 2000);
-    else if (ev.type == 2 && b == 1 && !busy) dtcClear();
+    bool busy = obd::dtcBusy(obd::dtcState);
+    if (setView == 1) {                                  // the codes: READ AGAIN, CLEAR CODES (asks first)
+      if (b == 0 && !busy) dtcRead();
+      else if (b == 1 && !busy) setView = 2;
+    } else if (setView == 2) {                           // are you sure: CANCEL, CLEAR
+      if (b == 0) setView = 1;
+      else if (b == 1 && dtcClear()) setView = 3;
+    } else if (setView == 3 && !busy) {                  // the result: OK (anywhere)
+      setView = 1;
+    }
   }
 }
 
@@ -2015,9 +2020,14 @@ void loop() {
   // ---- Settings: back to your page after a minute untouched (not while codes are being read or
   //      cleared), and a code request the car never answered gives up after 25 s
   {
-    bool busy = obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING;
+    uint8_t dst = obd::dtcState;
+    bool busy = obd::dtcBusy(dst);
     if (page == gr::P_SETTINGS && !busy && now - setTouchAt > 60000) closeSettings();
-    if (busy && dtcAskAt && now - dtcAskAt > 25000) { obd::dtcReq = 0; obd::dtcSet(obd::D_FAIL, "no answer"); dtcAskAt = 0; }
+    if (busy && dtcAskAt && now - dtcAskAt > 30000) {
+      obd::dtcReq = 0; dtcAskAt = 0;
+      if (dst == obd::D_CHECKING) obd::dtcSet(obd::D_UNCHECKED, "the check got no answer");
+      else obd::dtcSet(dst == obd::D_CLEARING ? obd::D_CLEARFAIL : obd::D_FAIL, "no answer");
+    }
   }
   // ---- requests from the web UI (it runs on another core)
   if (web::reqPeak)   { web::reqPeak = false; resetPeak(); }

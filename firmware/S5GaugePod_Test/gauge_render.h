@@ -116,13 +116,13 @@ struct Data {
   const float *warmMark = nullptr;
   float warmSecs = NOV, warmMi = NOV, warmEtaMin = NOV, warmDoneSecs = NOV, warmDoneMi = NOV;
   // Settings page (swipe up): the menu, or the trouble codes
-  uint8_t setView = 0;                 // 0 the menu, 1 trouble codes
+  uint8_t setView = 0;                 // 0 the menu, 1 trouble codes, 2 clear: are you sure, 3 clear: the result
   const char *setObd = "";             // the OBD row's value
   uint8_t setObdTone = 0;              // 0 grey, 1 green (connected), 2 amber (released)
   bool setWarm = true;                 // Warm-up page on a cold start
   int8_t setDtcN = -1;                 // codes read (-1 = not read yet)
   const struct SetDtc *setDtc = nullptr;
-  uint8_t setDtcState = 0;             // 0 none, 1 reading, 2 read, 3 failed, 4 clearing, 5 cleared, 6 not cleared
+  uint8_t setDtcState = 0;             // see SETTINGS below (0 none … 9 cleared, not checked)
   const char *setDtcMsg = "";
   const char *setInfo = "";            // footer: Wi-Fi name, address, firmware
   const PullSum *pull = nullptr;                       // last pull (Last Pull page)
@@ -1445,92 +1445,165 @@ static void heatDynamic(const Cfg &, const Data &d) {
 // Opened by swiping up from any page, closed by swiping down. The menu: three rows to tap (the OBD
 // link, the trouble codes, the Warm-up page on a cold start), each as wide as the circle at its height,
 // and a footer with the Wi-Fi name and the firmware. The codes view lists the engine's and gearbox's
-// trouble codes with a short name for the common ones, READ AGAIN, and HOLD TO CLEAR.
+// trouble codes with a short name for the common ones, READ AGAIN and CLEAR CODES. CLEAR CODES asks
+// first (view 2), then shows the clear and the check read after it (view 3).
 struct SetDtc { uint16_t raw; uint8_t kind, ecu; };   // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
-static const int SET_DTC_SHOW = 4;
-static const float SR_Y[3] = {C - 80, C - 16, C + 48}, SR_H = 54;
+// setDtcState: 0 none, 1 reading, 2 read, 3 not read, 4 clearing, 5 cleared and checked (any codes left
+// are permanent ones), 6 not cleared, 7 checking after the clear, 8 cleared but codes came back,
+// 9 cleared but the check got no answer
+static const int SET_DTC_SHOW = 3;
+static inline bool setBusy(uint8_t st) { return st == 1 || st == 4 || st == 7; }
+static const float SR_Y[3] = {C - 84, C - 10, C + 64}, SR_H = 62;
 static inline float srHalf(int i) {
   float dy = fabs_(SR_Y[i] - C) + SR_H / 2;
-  return sqrt_(208 * 208 - dy * dy) - 8;
+  return sqrt_(212 * 212 - dy * dy) - 8;
 }
 static void frameBox(float x, float y, float w, float h, Col c, float lw = 1.5f) {
   rect(x, y, w, lw, c); rect(x, y + h - lw, w, lw, c); rect(x, y, lw, h, c); rect(x + w - lw, y, lw, h, c);
+}
+// a thick round-ended stroke (for the tick and the cross)
+static void stroke(float x0, float y0, float x1, float y1, float r, Col c) {
+  float dx = x1 - x0, dy = y1 - y0, len = sqrt_(dx * dx + dy * dy);
+  int n = (int)(len / 1.5f) + 1;
+  for (int i = 0; i <= n; i++) disc(x0 + dx * i / n, y0 + dy * i / n, r, c);
 }
 // which menu row is at x, y (-1 none)
 static int settingsRow(int x, int y) {
   for (int i = 0; i < 3; i++) if (fabs_(y - SR_Y[i]) <= SR_H / 2 + 4 && fabs_(x - C) <= srHalf(i)) return i;
   return -1;
 }
-// the codes view's buttons: 0 READ AGAIN, 1 HOLD TO CLEAR (-1 none)
-static const float SB_Y = C + 136, SB_H = 46, SB_W = 138, SB_X[2] = {C - 74, C + 74};
+// the buttons along the bottom: 0 left (READ AGAIN / CANCEL), 1 right (CLEAR CODES / CLEAR), 2 the result's OK (-1 none)
+static const float SB_Y = C + 134, SB_H = 58, SB_W = 152, SB_X[2] = {C - 80, C + 80};
 static int settingsButton(int x, int y) {
   for (int i = 0; i < 2; i++) if (fabs_(y - SB_Y) <= SB_H / 2 + 6 && fabs_(x - SB_X[i]) <= SB_W / 2 + 4) return i;
   return -1;
 }
+static void setButton(float x, const char *s, Col line, Col ink, float lw) {
+  frameBox(x - SB_W / 2, SB_Y - SB_H / 2, SB_W, SB_H, line, lw);
+  text(C20, s, x, SB_Y, ink, 0, 0.8f);
+}
+static void setUpper(char *o, const char *i, int n) {
+  int k = 0; for (; i && i[k] && k < n - 1; k++) o[k] = (i[k] >= 'a' && i[k] <= 'z') ? (char)(i[k] - 32) : i[k];
+  o[k] = 0;
+}
 static void settingsStatic(const Cfg &) { face(); }
 static void settingsMenu(const Data &d) {
-  label(C20, "SETTINGS", C, C - 140, kLabel);
+  label(C24, "SETTINGS", C, C - 152, kLabel);
   const char *names[3] = {"OBD", "TROUBLE CODES", "WARM UP PAGE"};
   char n[8];
   const char *vals[3] = {d.setObd, "", d.setWarm ? "ON" : "OFF"};
   Col cols[3] = {d.setObdTone == 1 ? kGreen : d.setObdTone == 2 ? kAmber : kGrey, kGrey, d.setWarm ? kGreen : kGrey};
-  if (d.setDtcState == 1 || d.setDtcState == 4) vals[1] = "...";
+  if (setBusy(d.setDtcState)) vals[1] = "...";
   else if (d.setDtcN < 0) vals[1] = "READ";
   else if (d.setDtcN == 0) { vals[1] = "NONE"; cols[1] = kGreen; }
   else { fmt(n, (float)d.setDtcN, 0); vals[1] = n; cols[1] = kAmber; }
   for (int i = 0; i < 3; i++) {
     float h = srHalf(i), y = SR_Y[i];
     frameBox(C - h, y - SR_H / 2, 2 * h, SR_H, kFaint);
-    text(C20, names[i], C - h + 18, y, kLabel, -1, 1.2f);
-    text(C20, vals[i], C + h - 18, y, cols[i], 1, 1.2f);
+    text(C24, names[i], C - h + 18, y, kLabel, -1, 1.0f);
+    text(C24, vals[i], C + h - 18, y, cols[i], 1, 1.0f);
   }
-  if (d.setInfo && *d.setInfo) text(C16, d.setInfo, C, C + 110, kGrey, 0, 1.0f);
-  label(C13, "SWIPE DOWN TO CLOSE", C, C + 140, kDim);
+  if (d.setInfo && *d.setInfo) text(C16, d.setInfo, C, C + 124, kGrey, 0, 1.0f);
+  label(C16, "SWIPE DOWN TO CLOSE", C, C + 156, kDim);
 }
 static void settingsCodes(const Data &d) {
   char s[64], c[8];
-  label(C20, "TROUBLE CODES", C, C - 168, kLabel);
+  label(C24, "TROUBLE CODES", C, C - 172, kLabel);
   Col tone = kGrey; s[0] = 0;
-  auto up = [](char *o, const char *i, int n) { int k = 0; for (; i[k] && k < n - 1; k++) o[k] = (i[k] >= 'a' && i[k] <= 'z') ? (char)(i[k] - 32) : i[k]; o[k] = 0; };
-  char msg[40]; up(msg, d.setDtcMsg ? d.setDtcMsg : "", sizeof(msg));
+  char msg[40]; setUpper(msg, d.setDtcMsg, sizeof(msg));
   switch (d.setDtcState) {
     case 1: cat(s, "READING ENGINE AND GEARBOX"); break;
     case 3: cat(s, "NOT READ: ", msg); tone = kAmber; break;
     case 4: cat(s, "CLEARING"); break;
-    case 5: cat(s, "CLEARED"); tone = kGreen; break;
+    case 7: cat(s, "CHECKING"); break;
     case 6: cat(s, "NOT CLEARED: ", msg); tone = kAmber; break;
-    case 2:
-      if (d.setDtcN == 0) { cat(s, "ENGINE AND GEARBOX: NO CODES"); tone = kGreen; }
-      else { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " CODE" : " CODES", " IN ENGINE AND GEARBOX"); }
+    case 2: case 5: case 8: case 9:
+      if (d.setDtcN == 0) { cat(s, d.setDtcState == 5 ? "CLEARED: NO CODES" : "NO CODES"); tone = kGreen; }
+      else { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " CODE" : " CODES", d.setDtcState == 8 ? " CAME BACK" : ""); tone = d.setDtcState == 8 ? kAmber : kGrey; }
       break;
     default: cat(s, "TAP READ AGAIN");
   }
-  text(C16, s, C, C - 140, tone, 0, 1.0f);
-  if (d.setDtc && d.setDtcN > 0 && d.setDtcState != 1 && d.setDtcState != 4) {
+  text(C20, s, C, C - 140, tone, 0, 1.0f);
+  if (d.setDtc && d.setDtcN > 0 && !setBusy(d.setDtcState)) {
     static const char *kinds[3] = {"STORED", "PENDING", "PERMANENT"};
     int show = d.setDtcN < SET_DTC_SHOW ? d.setDtcN : SET_DTC_SHOW;
     for (int i = 0; i < show; i++) {
       const SetDtc &e = d.setDtc[i];
-      float y = C - 102 + i * 54;
+      float y = C - 100 + i * 64;
       dtcn::text(e.raw, c);
-      text(C24, c, C - 148, y, e.kind == 1 ? kAmber : kWhite, -1, 1.0f);
+      text(C28, c, C - 160, y, e.kind == 1 ? kAmber : kWhite, -1, 1.0f);
       cat(s, kinds[e.kind < 3 ? e.kind : 0], e.ecu ? " \302\267 GEARBOX" : " \302\267 ENGINE");
-      text(C13, s, C + 148, y, kGrey, 1, 1.0f);
+      text(C16, s, C + 160, y, kGrey, 1, 1.0f);
       const char *nm = dtcn::name(e.raw);
-      text(C16, nm ? nm : (c[0] == 'P' && c[1] == '0') ? "NOT IN THE LIST" : "MAKER CODE: SEE THE PHONE PAGE", C - 148, y + 22, kGrey, -1, 1.0f);
+      text(C20, nm ? nm : (c[0] == 'P' && c[1] == '0') ? "NOT IN THE LIST" : "MAKER CODE: SEE THE PHONE", C - 160, y + 26, kGrey, -1, 1.0f);
     }
-    if (d.setDtcN > show) { fmt(c, (float)(d.setDtcN - show), 0); cat(s, "+", c, " MORE ON THE PHONE PAGE"); text(C13, s, C, C + 100, kGrey, 0, 1.0f); }
+    if (d.setDtcN > show) { fmt(c, (float)(d.setDtcN - show), 0); cat(s, "+", c, " MORE ON THE PHONE PAGE"); text(C16, s, C, C + 88, kGrey, 0, 1.0f); }
   }
-  const char *bl[2] = {"READ AGAIN", "HOLD TO CLEAR"};
-  for (int i = 0; i < 2; i++) {
-    Col c2 = i ? kRed : kSilver;
-    frameBox(SB_X[i] - SB_W / 2, SB_Y - SB_H / 2, SB_W, SB_H, i ? kRed : kFaint, i ? 2.0f : 1.5f);
-    text(C13, bl[i], SB_X[i], SB_Y, c2, 0, 1.2f);
+  setButton(SB_X[0], "READ AGAIN", kFaint, kSilver, 1.5f);
+  setButton(SB_X[1], "CLEAR CODES", kRed, kRed, 2.0f);
+  label(C16, "SWIPE DOWN TO GO BACK", C, C + 186, kDim);
+}
+// view 2: are you sure?
+static void settingsConfirm(const Data &) {
+  arc(220, 226, 0, 360, kRed, 0.85f);
+  text(C28, "CLEAR ALL CODES?", C, C - 96, kWhite, 0, 1.0f);
+  text(C20, "ENGINE AND GEARBOX", C, C - 46, kGrey, 0, 1.0f);
+  text(C20, "THIS ALSO RESETS THE", C, C - 4, kGrey, 0, 1.0f);
+  text(C20, "READINESS MONITORS", C, C + 24, kGrey, 0, 1.0f);
+  text(C16, "(AN INSPECTION NEEDS THEM RUN AGAIN)", C, C + 60, kDim, 0, 1.0f);
+  setButton(SB_X[0], "CANCEL", kFaint, kSilver, 1.5f);
+  setButton(SB_X[1], "CLEAR", kRed, kRed, 2.5f);
+}
+// view 3: clearing, checking, then whether it worked (from the check read afterwards)
+static void settingsResult(const Data &d) {
+  uint8_t st = d.setDtcState;
+  char s[64], c[8], msg[40]; setUpper(msg, d.setDtcMsg, sizeof(msg));
+  const float IY = C - 92;                              // the tick / cross
+  if (setBusy(st)) {
+    arc(220, 226, 0, 360, kFaint);
+    text(C28, st == 7 ? "CHECKING" : "CLEARING", C, C - 30, kWhite, 0, 1.0f);
+    text(C20, st == 7 ? "READING THE CODES AGAIN" : "ENGINE AND GEARBOX", C, C + 10, kGrey, 0, 1.0f);
+    return;
   }
-  label(C13, "SWIPE DOWN TO GO BACK", C, C + 184, kDim);
+  bool good = st == 5, gone = st == 6 || st == 3;
+  Col col = good ? kGreen : gone ? kRed : kAmber;
+  arc(220, 226, 0, 360, col, 0.9f);
+  arc(36, 41, 0, 360, col, 1.0f, C, IY);
+  if (good) { stroke(C - 17, IY + 1, C - 5, IY + 13, 3.5f, col); stroke(C - 5, IY + 13, C + 18, IY - 12, 3.5f, col); }
+  else if (gone) { stroke(C - 13, IY - 13, C + 13, IY + 13, 3.5f, col); stroke(C - 13, IY + 13, C + 13, IY - 13, 3.5f, col); }
+  else { stroke(C, IY - 17, C, IY + 4, 3.5f, col); disc(C, IY + 15, 4.0f, col); }
+  const char *title = good ? "CODES CLEARED" : gone ? "NOT CLEARED" : st == 8 ? "CODES CAME BACK" : "CLEARED, NOT CHECKED";
+  text(C28, title, C, C - 18, col, 0, 1.0f);
+  s[0] = 0;
+  if (good && d.setDtcN <= 0) cat(s, "CHECKED: NO CODES LEFT");
+  else if (good) { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " PERMANENT CODE STAYS" : " PERMANENT CODES STAY"); }
+  else if (gone) cat(s, msg[0] ? msg : "NO ANSWER");
+  else if (st == 8) cat(s, "THE CAR SET THEM AGAIN RIGHT AWAY");
+  else cat(s, "THE CHECK GOT NO ANSWER");
+  text(C20, s, C, C + 20, kGrey, 0, 1.0f);
+  const char *s2 = good && d.setDtcN > 0 ? "UNTIL THE CAR RETESTS ITSELF" : gone ? "NOTHING WAS CHANGED" : st == 8 ? "THE FAULT IS STILL THERE" : st == 9 ? "TAP READ AGAIN TO CHECK" : "";
+  if (*s2) text(C16, s2, C, C + 50, kDim, 0, 1.0f);
+  if (st == 8 && d.setDtc && d.setDtcN > 0) {           // which ones came back
+    char line[40], *q = line;
+    for (int i = 0, k = 0; i < d.setDtcN && i < SET_DTC_SHOW && k < 3; i++) {
+      if (d.setDtc[i].kind == 2) continue;              // permanent ones were never going to clear
+      dtcn::text(d.setDtc[i].raw, c);
+      if (k++) { *q++ = ' '; *q++ = ' '; }
+      for (const char *t = c; *t;) *q++ = *t++;
+    }
+    *q = 0;
+    text(C24, line, C, C + 82, kWhite, 0, 1.0f);
+  }
+  frameBox(C - SB_W / 2, SB_Y - SB_H / 2, SB_W, SB_H, kFaint, 1.5f);
+  text(C20, "OK", C, SB_Y, kSilver, 0, 1.2f);
 }
 static void settingsDynamic(const Cfg &, const Data &d) {
-  if (d.setView == 1) settingsCodes(d); else settingsMenu(d);
+  switch (d.setView) {
+    case 1: settingsCodes(d); break;
+    case 2: settingsConfirm(d); break;
+    case 3: settingsResult(d); break;
+    default: settingsMenu(d);
+  }
 }
 
 // ================================================================ LAST PULL

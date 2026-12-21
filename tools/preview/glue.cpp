@@ -137,10 +137,13 @@ void g_warm(float oil, float clt, float clu, float gbx, float dif, float secs, f
 }
 // Settings page (swipe up on the car): the menu (view 0) or the trouble codes (view 1), with sample codes
 static const SetDtc demoCodes[3] = {{0x0302, 0, 0}, {0x0171, 1, 0}, {0x0730, 0, 1}};
+// view: 0 the menu, 1 the codes, 2 the clear question, 3 cleared and checked, 4 cleared but one came back
 void g_settings(int view) {
-  dat.setView = (uint8_t)view; dat.setObd = "CONNECTED"; dat.setObdTone = 1; dat.setWarm = true;
+  dat.setView = (uint8_t)(view > 3 ? 3 : view); dat.setObd = "CONNECTED"; dat.setObdTone = 1; dat.setWarm = true;
   dat.setDtcN = 3; dat.setDtc = demoCodes; dat.setDtcState = 2; dat.setDtcMsg = "3 codes";
-  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.3";
+  if (view == 3) { dat.setDtcN = 0; dat.setDtcState = 5; dat.setDtcMsg = "cleared, checked: no codes"; }
+  if (view == 4) { dat.setDtcN = 1; dat.setDtcState = 8; dat.setDtcMsg = "1 code came back"; }
+  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.3.1";
 }
 static uint16_t WFACE[W * H];
 static int wfaceKey = -1;

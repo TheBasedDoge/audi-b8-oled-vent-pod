@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.3 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.3.1 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -312,7 +312,7 @@ Built with esp32 core 3.3.12, GFX Library 1.6.9 and Adafruit ADS1X15 2.6.2. The 
 | **Fuel** | Air-fuel ratio per bank on two arcs with a stoichiometric tick and the ECU's target, in large numbers; under them the same layout as Temps: **INJ %** and **KNOCK °** side by side (the knock title becomes KNOCK ° CYL 2 in the warning colour when a cylinder retards), **FUEL PUMP PSI** centred below with the low side (LOW 78) centred under it | OBD |
 | **Heat** | Catalyst temperature per bank on two arcs (amber from 1800 °F, red from 1850 °F) in large numbers (CAT 1 °F, CAT 2 °F); under them the same layout as Temps: **OUTSIDE °F** and **PRE-SC °F** (intake before the supercharger) side by side, **IC PUMP %** centred below | OBD |
 | **Pull** | The last full-throttle pull: peak boost (big), gears, time and RPM; then four results as big numbers with their units in the titles: KNOCK °, LEANEST AFR, INTAKE RISE °F and FUEL PUMP PSI (against target); and a glowing halo round the edge of the screen for the whole pull at a glance: green when everything was fine, amber or red by its worst reading (knock, leanest AFR, hottest cat, injectors, fuel pump, boost against usual: the hottest cat and injectors still count, they're on the web page). A short line only when the boost needs words: BOOST LOW −2.1, BELT SLIP?, or LEARNING 1 OF 3 | Analog + OBD |
-| **Settings** | Not in the swipe cycle: swipe up from any page. OBD (release for a phone app / reconnect), trouble codes (read, hold to clear), Warm up page on or off; Wi-Fi name and firmware underneath (see *Settings page*) | OBD |
+| **Settings** | Not in the swipe cycle: swipe up from any page. OBD (release for a phone app / reconnect), trouble codes (read; clear asks first, then shows whether it worked), Warm up page on or off; Wi-Fi name and firmware underneath (see *Settings page*) | OBD |
 
 **Personal use only:** Audi Type's own notice says it is "for exclusive use by AUDI AG and its affiliates", and the S badge is Audi's trademark. Both are fine in your own car. If this ever becomes a J3DMParts product, switch to `python3 tools/gen_fonts.py <barlow dir> … barlow` and drop the badge.
 
@@ -508,7 +508,10 @@ The pod loses power with the ignition, so it never sees a drive finish. Instead,
 **Swipe up from any page** for Settings; swipe down (or sideways) to close it, and it closes itself after a minute untouched. It isn't one of the pages you swipe through, isn't remembered as your page, and the hold gestures (re-zero, peak reset) do nothing there.
 
 - **OBD**: CONNECTED / SEARCHING / NO CAR (adapter connected, ignition off) / RELEASED. Tap to **release** the adapter for a phone app: the pod disconnects and stops reconnecting (the adapter takes one connection at a time, which is why the pod used to grab it straight back). Tap again to reconnect; the next power-on reconnects anyway (unlike the web page's OBD on / off, it isn't saved). While released, every OBD reading on the pod is blank.
-- **Trouble codes**: READ, NONE, or how many. Tap for the codes view, which reads them straight away (if the last read is older than 30 s): Mode 03 (stored), 07 (pending) and 0A (permanent) from the engine (7E0) and the gearbox (7E1), each code once, up to 4 on the screen (the web page's OBD tab lists them all). Each shows its code, kind and module, and a short name from `dtc_names.h` for the common generic codes; a maker's own code (P1xxx, P3xxx …) says so. **READ AGAIN** reads them again; **HOLD TO CLEAR** (3 s) sends Mode 04 to every OBD module (7DF), only with the car stopped and the engine off with the ignition on (checked on the pod and again in the OBD task), then reads them again. Clearing also resets the readiness monitors, so an emissions inspection has to wait for them to run again. The ECU can still refuse (7F 04 22). A request the car never answers gives up after 25 s.
+- **Trouble codes**: READ, NONE, or how many. Tap for the codes view, which reads them straight away (if the last read is older than 30 s): Mode 03 (stored), 07 (pending) and 0A (permanent) from the engine (7E0) and the gearbox (7E1), each code once, up to 3 on the screen (the web page's OBD tab lists them all). Each shows its code, kind and module, and a short name from `dtc_names.h` for the common generic codes; a maker's own code (P1xxx, P3xxx …) says so. **READ AGAIN** reads them again.
+  - **CLEAR CODES** opens a pop-up: *Clear all codes?* (engine and gearbox; it also resets the readiness monitors) with CANCEL and CLEAR. CLEAR sends Mode 04 to every OBD module (7DF) with the car stopped (checked on the pod and again in the OBD task). The engine may be running: this car's ECUs accept Mode 04 with it running.
+  - Then the result screen: CLEARING, CHECKING (the codes are read again 1.5 s after the car accepts the clear), then whether it worked: **CODES CLEARED** (green tick; the check found no codes, or only permanent ones, which Mode 04 can't clear: they go when the car's own test passes), **CODES CAME BACK** (amber; stored or pending codes set again straight away, so the fault is still there; lists them), **NOT CLEARED** (red cross; the car refused, 7F 04 22, or didn't answer: nothing changed), or **CLEARED, NOT CHECKED** (amber; the clear was accepted but the check read got no answer). Tap OK to go back to the codes.
+  - Clearing also resets the readiness monitors, so an emissions inspection has to wait for them to run again. A request the car never answers gives up after 30 s.
 - **Warm up page**: the Warm-up page on a cold start, on or off (the same setting as the web page's).
 - The footer has the Wi-Fi network name and the firmware version.
 
@@ -690,6 +693,12 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.3.1 (2026-12-21)
+
+- **Settings page text is bigger** (the menu rows, the codes and their names, the buttons); 3 codes fit on the screen instead of 4.
+- **Clearing trouble codes with the engine running** (the car still has to be stopped).
+- **CLEAR CODES asks first** (a pop-up with CANCEL and CLEAR) instead of a 3 s hold, **then shows whether it worked**: the codes are read again after the clear, and the result screen says cleared (green), came back (amber, with the codes), not cleared (red) or not checked. The phone page's OBD tab says the same.
 
 ### 1.3 (2026-12-21)
 

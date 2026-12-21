@@ -923,9 +923,14 @@ static void runSelfTests() {
 // The pod's Settings page and the web page: read the codes (Mode 03 stored, 07 pending, 0A permanent)
 // from the engine (7E0) and the gearbox (7E1), and clear them (Mode 04 to every OBD module, 7DF).
 // Clearing also resets the readiness monitors (an emissions inspection needs them to run again), and
-// is only sent with the car stopped and the engine off (checked by the caller and again here).
+// is only sent with the car stopped (checked by the caller and again here); the engine may be running.
+// After a clear the codes are read again to check it worked: D_CLEARED means nothing came back (bar
+// permanent codes, which Mode 04 can't clear: they go when the car's own test passes), D_CLEARLEFT
+// that stored or pending codes came straight back (the fault is still there), D_UNCHECKED that the
+// clear was accepted but the check read got no answer.
 struct Dtc { uint16_t raw; uint8_t kind, ecu; };       // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
-enum DtcState : uint8_t { D_NONE, D_READING, D_READ, D_FAIL, D_CLEARING, D_CLEARED, D_CLEARFAIL };
+enum DtcState : uint8_t { D_NONE, D_READING, D_READ, D_FAIL, D_CLEARING, D_CLEARED, D_CLEARFAIL, D_CHECKING, D_CLEARLEFT, D_UNCHECKED };
+static inline bool dtcBusy(uint8_t st) { return st == D_READING || st == D_CLEARING || st == D_CHECKING; }
 static const int DTC_MAX = 24;
 static Dtc dtcTab[DTC_MAX];
 static volatile int dtcN = 0;
@@ -938,8 +943,10 @@ static portMUX_TYPE dtcMux = portMUX_INITIALIZER_UNLOCKED;
 static void dtcSet(uint8_t st, const char *msg) {
   portENTER_CRITICAL(&dtcMux); dtcState = st; strlcpy(dtcMsg, msg, sizeof(dtcMsg)); dtcSeq = dtcSeq + 1; portEXIT_CRITICAL(&dtcMux);
 }
-static void readDtcs() {
-  dtcSet(D_READING, "reading");
+// check: the read after a clear (the state stays CHECKING; the caller sets the result). Returns the
+// number of codes, or -1 if nothing answered.
+static int readDtcs(bool check = false) {
+  dtcSet(check ? D_CHECKING : D_READING, check ? "checking" : "reading");
   static const uint16_t ecus[2] = {0x7E0, 0x7E1};
   static const char *modes[3] = {"03", "07", "0A"};
   Dtc tmp[DTC_MAX]; int n = 0, answered = 0;
@@ -963,15 +970,18 @@ static void readDtcs() {
   portENTER_CRITICAL(&dtcMux);
   memcpy(dtcTab, tmp, sizeof(Dtc) * n); dtcN = n; dtcAt = millis();
   portEXIT_CRITICAL(&dtcMux);
-  if (!answered) { dtcSet(D_FAIL, "the car didn't answer"); logf(true, "trouble codes: no answer"); return; }
+  if (!answered) {
+    logf(true, "trouble codes: no answer");
+    if (!check) dtcSet(D_FAIL, "the car didn't answer");
+    return -1;
+  }
   char m[64]; snprintf(m, sizeof(m), n ? "%d code%s" : "no codes", n, n == 1 ? "" : "s");
-  dtcSet(D_READ, m);
+  if (!check) dtcSet(D_READ, m);
   logf(true, "trouble codes: %s", m);
+  return n;
 }
 static void clearDtcs() {
-  if ((fresh(F_KMH, 3000) && val[F_KMH] > 3) || (fresh(F_RPM, 3000) && val[F_RPM] > 300)) {
-    dtcSet(D_CLEARFAIL, "engine running or moving"); return;
-  }
+  if (fresh(F_KMH, 3000) && val[F_KMH] > 3) { dtcSet(D_CLEARFAIL, "the car is moving"); return; }
   dtcSet(D_CLEARING, "clearing");
   char r[200];
   bool v = verbose; verbose = true;
@@ -982,9 +992,19 @@ static void clearDtcs() {
   verbose = v;
   logf(true, "trouble codes: clear %s (%s)", ok ? "done" : "refused", r);
   if (!ok) { dtcSet(D_CLEARFAIL, strstr(r, "7F") ? "the car refused" : "no answer"); return; }
-  dtcSet(D_CLEARED, "cleared");
-  vTaskDelay(pdMS_TO_TICKS(1500));                     // then read them again
-  readDtcs();
+  dtcSet(D_CHECKING, "checking");
+  vTaskDelay(pdMS_TO_TICKS(1500));                     // then read them again to check
+  int n = readDtcs(true);
+  if (n < 0) { dtcSet(D_UNCHECKED, "the check got no answer"); logf(true, "trouble codes: cleared, check not answered"); return; }
+  int left = 0;
+  portENTER_CRITICAL(&dtcMux);
+  for (int i = 0; i < dtcN; i++) if (dtcTab[i].kind != 2) left++;
+  portEXIT_CRITICAL(&dtcMux);
+  char m[64] = "";
+  if (left) { snprintf(m, sizeof(m), "%d code%s came back", left, left == 1 ? "" : "s"); dtcSet(D_CLEARLEFT, m); }
+  else if (n) { snprintf(m, sizeof(m), "cleared, %d permanent left", n); dtcSet(D_CLEARED, m); }
+  else dtcSet(D_CLEARED, "cleared, checked: no codes");
+  logf(true, "trouble codes: %s", m[0] && (left || n) ? m : "cleared, checked: no codes");
 }
 static void serviceDtcs() {
   uint8_t q = dtcReq; if (!q) return;

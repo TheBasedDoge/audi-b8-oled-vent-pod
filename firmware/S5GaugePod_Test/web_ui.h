@@ -602,8 +602,8 @@ static void hDtcGet() {
   uint8_t st = obd::dtcState; uint32_t at = obd::dtcAt;
   strlcpy(msg, obd::dtcMsg, sizeof(msg));
   portEXIT_CRITICAL(&obd::dtcMux);
-  static const char *states[] = {"none", "reading", "read", "failed", "clearing", "cleared", "notcleared"};
-  s = "{\"state\":\""; s += states[st < 7 ? st : 0];
+  static const char *states[] = {"none", "reading", "read", "failed", "clearing", "cleared", "notcleared", "checking", "cameback", "unchecked"};
+  s = "{\"state\":\""; s += states[st < 10 ? st : 0];
   s += "\",\"msg\":\""; s += jesc(msg);
   s += "\",\"age\":"; s += at ? String((millis() - at) / 1000) : "null";
   s += ",\"codes\":[";
@@ -622,10 +622,9 @@ static void hDtcPost() {
   String d = server.arg("do");
   if (obd::released) { sendJson("{\"ok\":false,\"error\":\"OBD is released on the pod (Settings, OBD) for a phone app.\"}"); return; }
   if (obd::state != obd::S_RUN) { sendJson("{\"ok\":false,\"error\":\"The car isn't answering (ignition on, OBD connected?)\"}"); return; }
-  if (obd::dtcState == obd::D_READING || obd::dtcState == obd::D_CLEARING) { sendJson("{\"ok\":false,\"error\":\"Busy: wait a moment.\"}"); return; }
+  if (obd::dtcBusy(obd::dtcState)) { sendJson("{\"ok\":false,\"error\":\"Busy: wait a moment.\"}"); return; }
   if (d == "clear") {
     if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { sendJson("{\"ok\":false,\"error\":\"Only with the car stopped.\"}"); return; }
-    if (!obd::fresh(obd::F_RPM, 3000) || obd::val[obd::F_RPM] > 300) { sendJson("{\"ok\":false,\"error\":\"Switch the engine off first (ignition on).\"}"); return; }
     obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
   } else { obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1; }
   sendJson("{\"ok\":true}");
