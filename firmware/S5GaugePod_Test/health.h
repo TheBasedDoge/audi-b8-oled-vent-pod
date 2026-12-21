@@ -115,11 +115,13 @@ static bool trim(const char *path, const char *tmpPath) {
   if (n <= KEEP_TRIM) { fclose(f); return true; }
   FILE *t = fopen(tmpPath, "wb");
   if (!t) { fclose(f); return false; }
-  fwrite(&h, sizeof(h), 1, t);
+  bool ok = fwrite(&h, sizeof(h), 1, t) == 1;
   fseek(f, (long)sizeof(Header) + (n - KEEP_TRIM) * (long)sizeof(Rec), SEEK_SET);
-  Rec r;
-  while (fread(&r, sizeof(r), 1, f) == 1) fwrite(&r, sizeof(r), 1, t);
-  fclose(f); fclose(t);
+  Rec r; long copied = 0;
+  while (ok && fread(&r, sizeof(r), 1, f) == 1) { ok = fwrite(&r, sizeof(r), 1, t) == 1; copied += ok; }
+  fclose(f);
+  ok = fclose(t) == 0 && ok && copied == KEEP_TRIM;
+  if (!ok) { remove(tmpPath); return false; }        // storage full: keep the old file, never swap in a short one
   remove(path);
   return rename(tmpPath, path) == 0;
 }
@@ -135,7 +137,7 @@ static long append(const char *path, const char *tmpPath, Rec &r) {
   long n = countOf(f);
   fclose(f);
   if (!ok) return -1;
-  if (n > KEEP_MAX) { trim(path, tmpPath); n = KEEP_TRIM; }
+  if (n > KEEP_MAX && trim(path, tmpPath)) n = KEEP_TRIM;
   return n;
 }
 

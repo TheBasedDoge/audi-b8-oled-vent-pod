@@ -119,6 +119,7 @@ struct Data {
   uint8_t setView = 0;                 // 0 the menu, 1 trouble codes, 2 clear: are you sure, 3 clear: the result
   const char *setObd = "";             // the OBD row's value
   uint8_t setObdTone = 0;              // 0 grey, 1 green (connected), 2 amber (released)
+  uint8_t setDtcGap = 0;               // not answered in the last read: 1 the gearbox, 2 the engine's pending codes
   bool setWarm = true;                 // Warm-up page on a cold start
   int8_t setDtcN = -1;                 // codes read (-1 = not read yet)
   const struct SetDtc *setDtc = nullptr;
@@ -1450,7 +1451,7 @@ static void heatDynamic(const Cfg &, const Data &d) {
 struct SetDtc { uint16_t raw; uint8_t kind, ecu; };   // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
 // setDtcState: 0 none, 1 reading, 2 read, 3 not read, 4 clearing, 5 cleared and checked (any codes left
 // are permanent ones), 6 not cleared, 7 checking after the clear, 8 cleared but codes came back,
-// 9 cleared but the check got no answer
+// 9 cleared but the check got no answer, 10 one module refused and codes are left, 11 no answer at all
 static const int SET_DTC_SHOW = 3;
 static inline bool setBusy(uint8_t st) { return st == 1 || st == 4 || st == 7; }
 static const float SR_Y[3] = {C - 84, C - 10, C + 64}, SR_H = 62;
@@ -1473,7 +1474,7 @@ static int settingsRow(int x, int y) {
   return -1;
 }
 // the buttons along the bottom: 0 left (READ AGAIN / CANCEL), 1 right (CLEAR CODES / CLEAR), 2 the result's OK (-1 none)
-static const float SB_Y = C + 134, SB_H = 58, SB_W = 152, SB_X[2] = {C - 80, C + 80};
+static const float SB_Y = C + 129, SB_H = 54, SB_W = 146, SB_X[2] = {C - 77, C + 77};
 static int settingsButton(int x, int y) {
   for (int i = 0; i < 2; i++) if (fabs_(y - SB_Y) <= SB_H / 2 + 6 && fabs_(x - SB_X[i]) <= SB_W / 2 + 4) return i;
   return -1;
@@ -1495,7 +1496,7 @@ static void settingsMenu(const Data &d) {
   Col cols[3] = {d.setObdTone == 1 ? kGreen : d.setObdTone == 2 ? kAmber : kGrey, kGrey, d.setWarm ? kGreen : kGrey};
   if (setBusy(d.setDtcState)) vals[1] = "...";
   else if (d.setDtcN < 0) vals[1] = "READ";
-  else if (d.setDtcN == 0) { vals[1] = "NONE"; cols[1] = kGreen; }
+  else if (d.setDtcN == 0) { vals[1] = "NONE"; cols[1] = d.setDtcGap ? kGrey : kGreen; }
   else { fmt(n, (float)d.setDtcN, 0); vals[1] = n; cols[1] = kAmber; }
   for (int i = 0; i < 3; i++) {
     float h = srHalf(i), y = SR_Y[i];
@@ -1512,18 +1513,25 @@ static void settingsCodes(const Data &d) {
   Col tone = kGrey; s[0] = 0;
   char msg[40]; setUpper(msg, d.setDtcMsg, sizeof(msg));
   switch (d.setDtcState) {
-    case 1: cat(s, "READING ENGINE AND GEARBOX"); break;
-    case 3: cat(s, "NOT READ: ", msg); tone = kAmber; break;
+    case 1: cat(s, "READING"); break;
+    case 3: cat(s, "NOT READ"); tone = kAmber; break;
     case 4: cat(s, "CLEARING"); break;
     case 7: cat(s, "CHECKING"); break;
-    case 6: cat(s, "NOT CLEARED: ", msg); tone = kAmber; break;
-    case 2: case 5: case 8: case 9:
-      if (d.setDtcN == 0) { cat(s, d.setDtcState == 5 ? "CLEARED: NO CODES" : "NO CODES"); tone = kGreen; }
-      else { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " CODE" : " CODES", d.setDtcState == 8 ? " CAME BACK" : ""); tone = d.setDtcState == 8 ? kAmber : kGrey; }
+    case 6: cat(s, "NOT CLEARED"); tone = kAmber; break;
+    case 9: case 11: cat(s, "NOT CHECKED"); tone = kAmber; break;
+    case 2: case 5: case 8: case 10:
+      if (d.setDtcN == 0) { cat(s, d.setDtcState == 5 ? "CLEARED: NO CODES" : "NO CODES"); tone = d.setDtcGap ? kGrey : kGreen; }
+      else { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " CODE" : " CODES", d.setDtcState == 8 ? " CAME BACK" : (d.setDtcGap & 1) ? " \302\267 ENGINE ONLY" : ""); tone = d.setDtcState == 8 ? kAmber : kGrey; }
       break;
     default: cat(s, "TAP READ AGAIN");
   }
   text(C20, s, C, C - 140, tone, 0, 1.0f);
+  // in the middle, when there's no list: why it wasn't read, or what "no codes" doesn't speak for
+  const char *mid = "";
+  if (d.setDtcState == 3) mid = msg;
+  else if (d.setDtcState == 9 || d.setDtcState == 11) mid = "TAP READ AGAIN";
+  else if (d.setDtcN == 0 && !setBusy(d.setDtcState)) mid = (d.setDtcGap & 1) ? "THE GEARBOX DIDN'T ANSWER" : (d.setDtcGap & 2) ? "PENDING CODES NOT ANSWERED" : "";
+  if (*mid) text(C20, mid, C, C - 20, kAmber, 0, 1.0f);
   if (d.setDtc && d.setDtcN > 0 && !setBusy(d.setDtcState)) {
     static const char *kinds[3] = {"STORED", "PENDING", "PERMANENT"};
     int show = d.setDtcN < SET_DTC_SHOW ? d.setDtcN : SET_DTC_SHOW;
@@ -1565,25 +1573,29 @@ static void settingsResult(const Data &d) {
     text(C20, st == 7 ? "READING THE CODES AGAIN" : "ENGINE AND GEARBOX", C, C + 10, kGrey, 0, 1.0f);
     return;
   }
-  bool good = st == 5, gone = st == 6 || st == 3;
+  bool good = st == 5, gone = st == 6 || st == 3, part = st == 10, came = st == 8;
   Col col = good ? kGreen : gone ? kRed : kAmber;
   arc(220, 226, 0, 360, col, 0.9f);
   arc(36, 41, 0, 360, col, 1.0f, C, IY);
   if (good) { stroke(C - 17, IY + 1, C - 5, IY + 13, 3.5f, col); stroke(C - 5, IY + 13, C + 18, IY - 12, 3.5f, col); }
   else if (gone) { stroke(C - 13, IY - 13, C + 13, IY + 13, 3.5f, col); stroke(C - 13, IY + 13, C + 13, IY - 13, 3.5f, col); }
   else { stroke(C, IY - 17, C, IY + 4, 3.5f, col); disc(C, IY + 15, 4.0f, col); }
-  const char *title = good ? "CODES CLEARED" : gone ? "NOT CLEARED" : st == 8 ? "CODES CAME BACK" : "CLEARED, NOT CHECKED";
+  const char *title = good ? "CODES CLEARED" : gone ? "NOT CLEARED" : came ? "CODES CAME BACK" : part ? "NOT ALL CLEARED" : st == 11 ? "NO ANSWER" : "CLEARED, NOT CHECKED";
   text(C28, title, C, C - 18, col, 0, 1.0f);
   s[0] = 0;
-  if (good && d.setDtcN <= 0) cat(s, "CHECKED: NO CODES LEFT");
+  if (good && d.setDtcN <= 0) cat(s, (d.setDtcGap & 1) ? "NO CODES LEFT IN THE ENGINE" : "CHECKED: NO CODES LEFT");
   else if (good) { fmt(c, (float)d.setDtcN, 0); cat(s, c, d.setDtcN == 1 ? " PERMANENT CODE STAYS" : " PERMANENT CODES STAY"); }
   else if (gone) cat(s, msg[0] ? msg : "NO ANSWER");
-  else if (st == 8) cat(s, "THE CAR SET THEM AGAIN RIGHT AWAY");
+  else if (came) cat(s, "THE CAR SET THEM AGAIN RIGHT AWAY");
+  else if (part) cat(s, "ONE MODULE REFUSED");
+  else if (st == 11) cat(s, "IT MAY OR MAY NOT HAVE CLEARED");
   else cat(s, "THE CHECK GOT NO ANSWER");
   text(C20, s, C, C + 20, kGrey, 0, 1.0f);
-  const char *s2 = good && d.setDtcN > 0 ? "UNTIL THE CAR RETESTS ITSELF" : gone ? "NOTHING WAS CHANGED" : st == 8 ? "THE FAULT IS STILL THERE" : st == 9 ? "TAP READ AGAIN TO CHECK" : "";
+  const char *s2 = good && d.setDtcN > 0 ? "UNTIL THE CAR RETESTS ITSELF" : good && (d.setDtcGap & 1) ? "THE GEARBOX DIDN'T ANSWER" :
+                   gone ? (d.setDtcN > 0 ? "THE CODES ARE STILL THERE" : "NOTHING WAS CHANGED") : came ? "THE FAULT IS STILL THERE" : part ? "STILL THERE:" :
+                   st == 9 || st == 11 ? "TAP READ AGAIN TO CHECK" : "";
   if (*s2) text(C16, s2, C, C + 50, kDim, 0, 1.0f);
-  if (st == 8 && d.setDtc && d.setDtcN > 0) {           // which ones came back
+  if ((came || part) && d.setDtc && d.setDtcN > 0) {     // which ones
     char line[40], *q = line;
     for (int i = 0, k = 0; i < d.setDtcN && i < SET_DTC_SHOW && k < 3; i++) {
       if (d.setDtc[i].kind == 2) continue;              // permanent ones were never going to clear
@@ -1592,7 +1604,7 @@ static void settingsResult(const Data &d) {
       for (const char *t = c; *t;) *q++ = *t++;
     }
     *q = 0;
-    text(C24, line, C, C + 82, kWhite, 0, 1.0f);
+    text(C24, line, C, C + 78, kWhite, 0, 1.0f);
   }
   frameBox(C - SB_W / 2, SB_Y - SB_H / 2, SB_W, SB_H, kFaint, 1.5f);
   text(C20, "OK", C, SB_Y, kSilver, 0, 1.2f);

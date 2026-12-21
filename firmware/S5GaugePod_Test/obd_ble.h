@@ -102,7 +102,10 @@ static volatile int      knockCyl = 0;
 // Called (on the OBD task) with RPM and road speed taken from the same reply, for the gear
 static void (*onRpmSpeed)(float rpm, float kmh) = nullptr;
 static bool speedInFast = true;                     // speed comes with RPM in the fast group (010C0D)
-static inline bool fresh(int f, uint32_t maxAgeMs = 3000) { return valAt[f] && millis() - valAt[f] < maxAgeMs; }
+static inline bool fresh(int f, uint32_t maxAgeMs = 3000) {
+  uint32_t at = valAt[f];                           // read once, before the clock: the OBD task can update it in between
+  return at && millis() - at < maxAgeMs;
+}
 // How old a reading may be and still count, about 2.5 times the slowest it arrives (at cruise or on
 // boost, see the poll list and the OBD tab's table). Logs 33-38: the boost schedule and the pauses
 // in pulls left several readings slower than the windows they had, so pages flickered to "--", the
@@ -256,15 +259,23 @@ static ClientCB clientCB;
 // Send one command, wait for the '>' prompt. out gets the reply (CR-separated lines,
 // prompt removed). On a timeout it waits a little longer for the late prompt so the
 // next command doesn't pick up this one's reply.
+// Letting go of the adapter (released on the pod, or OBD switched off): every request fails from then
+// on, so whatever was under way (starting up, a protocol search, a code read) ends at once and the task
+// disconnects, instead of holding on to it for up to 20 s more.
+static inline bool letGo() { return released || !enabled; }
+static void setReleased(bool on) {
+  released = on;
+  if (on && rxSem) xSemaphoreGive(rxSem);          // don't sit out the answer being waited for
+}
 static bool request(const char *cmd, char *out, size_t outSize, uint32_t timeoutMs = 1000) {
   out[0] = 0;
-  if (!client || !client->isConnected() || !txChr || linkLost) return false;
+  if (!client || !client->isConnected() || !txChr || linkLost || letGo()) return false;
   xSemaphoreTake(rxSem, 0);
   portENTER_CRITICAL(&rxMux); rxLen = 0; portEXIT_CRITICAL(&rxMux);
   char b[64];
   int n = snprintf(b, sizeof(b), "%s\r", cmd);
   if (!txChr->writeValue((const uint8_t *)b, n, txResponse)) { logf(true, "> %s  (write failed)", cmd); return false; }
-  bool ok = xSemaphoreTake(rxSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE && !linkLost;
+  bool ok = xSemaphoreTake(rxSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE && !linkLost && !letGo();
   portENTER_CRITICAL(&rxMux);
   int L = rxLen; if (L > (int)outSize - 1) L = (int)outSize - 1;
   memcpy(out, rxBuf, L); out[L] = 0;
@@ -275,7 +286,7 @@ static bool request(const char *cmd, char *out, size_t outSize, uint32_t timeout
     shown[k] = 0;
     logf(false, "> %s  < %s%s", cmd, shown, ok ? "" : "  (timeout)");
   }
-  if (!ok && !linkLost) xSemaphoreTake(rxSem, pdMS_TO_TICKS(300));   // swallow a late prompt
+  if (!ok && !linkLost && !letGo()) xSemaphoreTake(rxSem, pdMS_TO_TICKS(300));   // swallow a late prompt
   return ok;
 }
 
@@ -347,6 +358,7 @@ static bool connectAdapter() {
   scan->setInterval(100);
   scan->setWindow(99);
   NimBLEScanResults res = scan->getResults(4000, false);
+  if (letGo()) { scan->clearResults(); return false; }
   // Saved address first (any signal strength). Otherwise the STRONGEST device whose name
   // matches, and only if it's close: in the car the adapter is a metre away (about -50 to
   // -70 dBm), so this won't grab another car's adapter in the garage or a neighbour's.
@@ -442,6 +454,7 @@ static bool readMask(int range, uint32_t timeoutMs) {
 
 static bool triedAuto = false;                     // one ATSP0 attempt per adapter connection
 static bool craSet = false, fcSet = false;         // the adapter's listen address / flow control are set for another module
+static uint16_t curTarget = 0;                     // the module requests go to right now (0 = the engine, normal polling)
 static bool probeCar() {
   char r[128];
   verbose = true;
@@ -453,7 +466,7 @@ static bool probeCar() {
   request("ATCRA", r, sizeof(r), 1000);             // no address = listen as before (ELM327 1.4b+)
   if (strchr(r, '?')) request("ATAR", r, sizeof(r), 1000);
   request("ATFCSM0", r, sizeof(r), 1000);
-  craSet = fcSet = false;
+  craSet = fcSet = false; curTarget = 0;
   request("ATSH7DF", r, sizeof(r), 1000);           // broadcast for the first contact
   ecuHeader = false;
   bool ok = readMask(0, 3000);
@@ -807,6 +820,7 @@ static bool isStd(uint16_t h) { return h >= 0x7E0 && h <= 0x7E7; }
 static uint16_t replyAddr(uint16_t h) { return isStd(h) ? h + 8 : h + 0x6A; }
 static void setTarget(uint16_t h, bool longReplies = true) {
   char c[24], r[48];
+  curTarget = h;
   snprintf(c, sizeof(c), "ATSH%03X", h); request(c, r, sizeof(r), 1000);
   if (!isStd(h) || craSet) { snprintf(c, sizeof(c), "ATCRA%03X", replyAddr(h)); request(c, r, sizeof(r), 1000); craSet = true; }
   if (!isStd(h) && longReplies) {
@@ -817,6 +831,7 @@ static void setTarget(uint16_t h, bool longReplies = true) {
 }
 static void restoreTarget() {
   char r[48];
+  curTarget = 0;
   request(ecuHeader ? "ATSH7E0" : "ATSH7DF", r, sizeof(r), 1000);
   if (craSet) {
     request("ATCRA", r, sizeof(r), 1000);         // no address = listen as before (ELM327 1.4b+)
@@ -895,6 +910,7 @@ static bool readMisfires() {
 
 static void runSelfTests() {
   selfBusy = true;
+  if (curTarget) restoreTarget();                  // a scan may have the adapter on another module
   char r[400];
   uint8_t mids[96]; int nm = 0;
   for (int base = 0; base <= 0xE0; base += 0x20) {            // which monitor IDs this ECU has
@@ -923,41 +939,69 @@ static void runSelfTests() {
 // The pod's Settings page and the web page: read the codes (Mode 03 stored, 07 pending, 0A permanent)
 // from the engine (7E0) and the gearbox (7E1), and clear them (Mode 04 to every OBD module, 7DF).
 // Clearing also resets the readiness monitors (an emissions inspection needs them to run again), and
-// is only sent with the car stopped (checked by the caller and again here); the engine may be running.
-// After a clear the codes are read again to check it worked: D_CLEARED means nothing came back (bar
-// permanent codes, which Mode 04 can't clear: they go when the car's own test passes), D_CLEARLEFT
-// that stored or pending codes came straight back (the fault is still there), D_UNCHECKED that the
-// clear was accepted but the check read got no answer.
+// is only sent with the car stopped (the speed is asked again right before it); the engine may be running.
+//
+// A read only counts if the engine answered: silence (NO DATA) is never "no codes". What else didn't
+// answer is kept in dtcGap and said with the result.
+//
+// After a clear the codes are read again, and that read decides what it says, not the answer to the
+// clear alone (a slow module can answer late, or after the adapter has stopped listening):
+//   D_CLEARED    no stored or pending codes left (permanent ones stay until the car's own test passes)
+//   D_CLEARLEFT  the car said yes, and codes came straight back: the fault is still there
+//   D_CLEARPART  one module said yes, another refused, and codes are left
+//   D_CLEARFAIL  refused (or not sent): the codes are still there
+//   D_UNCHECKED  the car said yes, but the check got no answer
+//   D_UNSURE     no answer to the clear and none to the check: not known either way
 struct Dtc { uint16_t raw; uint8_t kind, ecu; };       // kind 0 stored, 1 pending, 2 permanent; ecu 0 engine, 1 gearbox
-enum DtcState : uint8_t { D_NONE, D_READING, D_READ, D_FAIL, D_CLEARING, D_CLEARED, D_CLEARFAIL, D_CHECKING, D_CLEARLEFT, D_UNCHECKED };
+enum DtcState : uint8_t { D_NONE, D_READING, D_READ, D_FAIL, D_CLEARING, D_CLEARED, D_CLEARFAIL, D_CHECKING, D_CLEARLEFT, D_UNCHECKED, D_CLEARPART, D_UNSURE, D_STATES };
+enum : uint8_t { GAP_GEARBOX = 1, GAP_PENDING = 2 };   // dtcGap: the gearbox didn't answer / the engine didn't answer Mode 07
 static inline bool dtcBusy(uint8_t st) { return st == D_READING || st == D_CLEARING || st == D_CHECKING; }
+// the list on hand no longer says what's in the car (the last try got no answer)
+static inline bool dtcStale(uint8_t st) { return st == D_NONE || st == D_FAIL || st == D_UNCHECKED || st == D_UNSURE; }
 static const int DTC_MAX = 24;
 static Dtc dtcTab[DTC_MAX];
 static volatile int dtcN = 0;
 static volatile uint8_t dtcState = D_NONE;
+static volatile uint8_t dtcGap = 0;
 static volatile uint8_t dtcReq = 0;                   // 1 read, 2 clear (then read again)
-static volatile uint32_t dtcAt = 0;                   // millis() of the last read
+static volatile uint32_t dtcAt = 0;                   // millis() of the last read that was answered
 static volatile uint16_t dtcSeq = 0;                  // bumped on every change
 static char dtcMsg[64] = "";
 static portMUX_TYPE dtcMux = portMUX_INITIALIZER_UNLOCKED;
 static void dtcSet(uint8_t st, const char *msg) {
   portENTER_CRITICAL(&dtcMux); dtcState = st; strlcpy(dtcMsg, msg, sizeof(dtcMsg)); dtcSeq = dtcSeq + 1; portEXIT_CRITICAL(&dtcMux);
 }
+// How long the adapter listens for an answer. Polling runs on ATAT2 (as short as the quick answers
+// allow, 0.2 s at most); trouble codes can take longer, so those get a fixed time.
+static void dtcTiming(const char *st) { char r[32], c[8]; request("ATAT0", r, sizeof(r), 1000); snprintf(c, sizeof(c), "ATST%s", st); request(c, r, sizeof(r), 1000); }
+static void pollTiming() { char r[32]; request("ATST32", r, sizeof(r), 1000); request("ATAT2", r, sizeof(r), 1000); }   // 32 = the default, 0.2 s
+
 // check: the read after a clear (the state stays CHECKING; the caller sets the result). Returns the
-// number of codes, or -1 if nothing answered.
+// number of codes, or -1 if the engine didn't answer (the last good list is kept then).
 static int readDtcs(bool check = false) {
   dtcSet(check ? D_CHECKING : D_READING, check ? "checking" : "reading");
   static const uint16_t ecus[2] = {0x7E0, 0x7E1};
   static const char *modes[3] = {"03", "07", "0A"};
-  Dtc tmp[DTC_MAX]; int n = 0, answered = 0;
+  static const uint8_t modeNo[3] = {0x03, 0x07, 0x0A};
+  Dtc tmp[DTC_MAX]; int n = 0, dead = 0;
+  bool got[2][3] = {};
   char r[400];
   bool v = verbose; verbose = true;
-  for (int e = 0; e < 2; e++) {
+  dtcTiming("32");
+  for (int e = 0; e < 2 && dead < 2; e++) {
     setTarget(ecus[e]);
-    for (int m = 0; m < 3; m++) {
-      uint16_t raw[16];
-      int k = request(modes[m], r, sizeof(r), 2500) ? obdp::parseDtcs(r, (uint8_t)strtol(modes[m], nullptr, 16), raw, 16) : -1;
-      if (k >= 0) answered++;
+    for (int m = 0; m < 3 && dead < 2; m++) {
+      uint16_t raw[16]; int k = -1;
+      // stored and pending get a second go with more time (0.6 s) before they count as not answered;
+      // a module that said nothing at all to Mode 03 isn't asked the rest
+      for (int go = 0; go < (m < 2 ? 2 : 1) && k < 0 && dead < 2; go++) {
+        if (go) dtcTiming("96");
+        if (request(modes[m], r, sizeof(r), 2500)) { dead = 0; k = obdp::parseDtcs(r, modeNo[m], raw, 16); }
+        else dead++;                                   // the adapter itself is silent: twice in a row and it's over
+        if (go) dtcTiming("32");
+      }
+      got[e][m] = k >= 0;
+      if (m == 0 && k < 0) break;
       for (int i = 0; i < k && n < DTC_MAX; i++) {
         bool dup = false;                              // a code both stored and permanent: shown once, as stored
         for (int j = 0; j < n; j++) if (tmp[j].raw == raw[i] && tmp[j].ecu == e) dup = true;
@@ -966,45 +1010,57 @@ static int readDtcs(bool check = false) {
     }
   }
   restoreTarget();
+  pollTiming();
   verbose = v;
-  portENTER_CRITICAL(&dtcMux);
-  memcpy(dtcTab, tmp, sizeof(Dtc) * n); dtcN = n; dtcAt = millis();
-  portEXIT_CRITICAL(&dtcMux);
-  if (!answered) {
-    logf(true, "trouble codes: no answer");
-    if (!check) dtcSet(D_FAIL, "the car didn't answer");
+  if (!got[0][0]) {
+    logf(true, "trouble codes: the engine didn't answer");
+    if (!check) dtcSet(D_FAIL, "no answer");
     return -1;
   }
+  const uint8_t gap = (got[1][0] ? 0 : GAP_GEARBOX) | (got[0][1] ? 0 : GAP_PENDING);
+  portENTER_CRITICAL(&dtcMux);
+  memcpy(dtcTab, tmp, sizeof(Dtc) * n); dtcN = n; dtcAt = millis(); dtcGap = gap;
+  portEXIT_CRITICAL(&dtcMux);
   char m[64]; snprintf(m, sizeof(m), n ? "%d code%s" : "no codes", n, n == 1 ? "" : "s");
   if (!check) dtcSet(D_READ, m);
-  logf(true, "trouble codes: %s", m);
+  logf(true, "trouble codes: %s%s%s", m, gap & GAP_GEARBOX ? ", the gearbox didn't answer" : "", gap & GAP_PENDING ? ", pending codes not answered" : "");
   return n;
 }
 static void clearDtcs() {
-  if (fresh(F_KMH, 3000) && val[F_KMH] > 3) { dtcSet(D_CLEARFAIL, "the car is moving"); return; }
   dtcSet(D_CLEARING, "clearing");
+  if (curTarget) restoreTarget();
+  // the speed now, not the last one polled: that can be from before a dropout
+  if (!runMode01("010D") || !fresh(F_KMH, 1500)) { dtcSet(D_CLEARFAIL, "no speed reading"); return; }
+  if (val[F_KMH] > 3) { dtcSet(D_CLEARFAIL, "the car is moving"); return; }
   char r[200];
   bool v = verbose; verbose = true;
   request("ATSH7DF", r, sizeof(r), 1000);              // every OBD module
+  curTarget = 0x7DF;
   if (craSet) { request("ATCRA", r, sizeof(r), 1000); craSet = false; }
-  bool ok = request("04", r, sizeof(r), 5000) && obdp::clearOk(r);
+  dtcTiming("FF");                                     // a clear can take the engine a while: 1 s after each answer
+  bool answered = request("04", r, sizeof(r), 8000);
+  obdp::ClearReply a = obdp::parseClear(answered ? r : "");
   restoreTarget();
+  pollTiming();
   verbose = v;
-  logf(true, "trouble codes: clear %s (%s)", ok ? "done" : "refused", r);
-  if (!ok) { dtcSet(D_CLEARFAIL, strstr(r, "7F") ? "the car refused" : "no answer"); return; }
+  for (char *c = r; *c; c++) if (*c == '\r' || *c == '\n') *c = ' ';
+  logf(true, "trouble codes: clear sent, %d yes, %d refused%s (%s)", a.yes, a.no, a.wait ? ", still working" : "", r);
+  if (!a.yes && a.no && !a.wait) { dtcSet(D_CLEARFAIL, "the car refused"); return; }
   dtcSet(D_CHECKING, "checking");
-  vTaskDelay(pdMS_TO_TICKS(1500));                     // then read them again to check
-  int n = readDtcs(true);
-  if (n < 0) { dtcSet(D_UNCHECKED, "the check got no answer"); logf(true, "trouble codes: cleared, check not answered"); return; }
-  int left = 0;
+  vTaskDelay(pdMS_TO_TICKS(a.yes ? 1500 : 3000));      // then read them again to check (longer if it was still at it)
+  int n = readDtcs(true), left = 0;
+  if (n < 0) { if (a.yes) dtcSet(D_UNCHECKED, "the check got no answer"); else dtcSet(D_UNSURE, "no answer"); return; }
   portENTER_CRITICAL(&dtcMux);
   for (int i = 0; i < dtcN; i++) if (dtcTab[i].kind != 2) left++;
   portEXIT_CRITICAL(&dtcMux);
   char m[64] = "";
-  if (left) { snprintf(m, sizeof(m), "%d code%s came back", left, left == 1 ? "" : "s"); dtcSet(D_CLEARLEFT, m); }
-  else if (n) { snprintf(m, sizeof(m), "cleared, %d permanent left", n); dtcSet(D_CLEARED, m); }
-  else dtcSet(D_CLEARED, "cleared, checked: no codes");
-  logf(true, "trouble codes: %s", m[0] && (left || n) ? m : "cleared, checked: no codes");
+  uint8_t st;
+  if (!left) { st = D_CLEARED; if (n) snprintf(m, sizeof(m), "cleared, %d permanent left", n); else strlcpy(m, "cleared, checked: no codes", sizeof(m)); }
+  else if (!a.yes) { st = D_CLEARFAIL; strlcpy(m, "no answer", sizeof(m)); }
+  else if (a.no) { st = D_CLEARPART; strlcpy(m, "one module refused", sizeof(m)); }
+  else { st = D_CLEARLEFT; snprintf(m, sizeof(m), "%d code%s came back", left, left == 1 ? "" : "s"); }
+  dtcSet(st, m);
+  logf(true, "trouble codes: %s", m);
 }
 static void serviceDtcs() {
   uint8_t q = dtcReq; if (!q) return;
@@ -1049,6 +1105,7 @@ static void serviceConsole() {
   uint16_t addr = 0;
   bool hdr = strlen(c0) > 4 && c0[3] == ':' && parseAddr(c0, addr);
   if (!hdr) {
+    if (curTarget) restoreTarget();                // a scan may have the adapter on another module
     if (!request(consoleCmd, r, sizeof(r), 5000)) strlcpy(r, "(no reply)", sizeof(r));
   } else {
     char h[4] = {c0[0], c0[1], c0[2], 0}, cmds[48], one[128];
@@ -1119,7 +1176,7 @@ static bool scanService() {
   if (rq) {
     scanReq = 0;
     if (rq == 3) { if (scanMode != SC_IDLE) scanFinish("stopped"); }
-    else if (rq == 4) { portENTER_CRITICAL(&scanMux); scanTab.clear(); portEXIT_CRITICAL(&scanMux); scanMsg[0] = 0; scanMode = SC_IDLE; }
+    else if (rq == 4) { if (scanMode != SC_IDLE) restoreTarget(); portENTER_CRITICAL(&scanMux); scanTab.clear(); portEXIT_CRITICAL(&scanMux); scanMsg[0] = 0; scanMode = SC_IDLE; }
     else if (rq == 5) {
       if (scanMode != SC_IDLE) restoreTarget();
       nMods = 0; modPass = 0; scanCur = 0; scanDone = 0; scanTotal = SWEEP_N; scanStartMs = millis();
@@ -1144,6 +1201,14 @@ static bool scanService() {
     }
   }
   if (scanMode == SC_IDLE) return false;
+  // A scan only starts with the car parked, but it pauses the readings (speed too), so it would carry on
+  // if you then drove off, with every warning asleep. The speed is asked every 5 s: moving ends the scan.
+  static uint32_t speedAsked = 0;
+  if (millis() - speedAsked > 5000) {
+    speedAsked = millis();
+    if (curTarget) restoreTarget();
+    if (runMode01("010D") && val[F_KMH] > 3) { scanFinish("stopped: the car is moving"); return true; }
+  }
   if (scanMode == SC_MODULES) {
     char c[24], r[200];
     if (modPass == 0) {
@@ -1154,7 +1219,7 @@ static bool scanService() {
       }
       uint16_t a = sweepAddr(scanCur);
       snprintf(c, sizeof(c), "ATSH%03X", a); request(c, r, sizeof(r), 1000);
-      snprintf(c, sizeof(c), "ATCRA%03X", replyAddr(a)); request(c, r, sizeof(r), 1000); craSet = true;
+      snprintf(c, sizeof(c), "ATCRA%03X", replyAddr(a)); request(c, r, sizeof(r), 1000); craSet = true; curTarget = a;
       bool alive = request("3E00", r, sizeof(r), 300) && obdp::classify(r) == obdp::OK && (strstr(r, "7E00") || strstr(r, "7F3E"));
       if (alive && nMods < (int)(sizeof(mods) / sizeof(mods[0]))) {
         portENTER_CRITICAL(&scanMux); mods[nMods].a = a; mods[nMods].name[0] = 0; nMods = nMods + 1; portEXIT_CRITICAL(&scanMux);
@@ -1187,6 +1252,9 @@ static bool scanService() {
   uint16_t did;
   if (scanMode == SC_DISCOVER) { if (scanCur > scanTo) { scanFinish("scan finished"); return true; } did = (uint16_t)scanCur; }
   else { if (scanCur >= scanTab.n) { scanFinish("snapshot finished"); return true; } did = scanTab.e[scanCur].did; }
+  // something else may have used the adapter since the last one (codes, the console, a reconnect)
+  uint16_t scanAddr;
+  if (parseAddr(scanHdr, scanAddr) && curTarget != scanAddr) setTarget(scanAddr);
   char c[12], r[200];
   snprintf(c, sizeof(c), "22%04X", did);
   uint8_t b[scanx::MAXB]; int n = 0;
@@ -1216,7 +1284,7 @@ static void pollLoop() {
   speedInFast = obdp::supported(supportedMask, 0x0D);
   int speedMiss = 0;
   for (;;) {
-    if (!enabled || released || !client->isConnected() || linkLost) return;
+    if (letGo() || !client->isConnected() || linkLost) return;
     if (verbose && (int32_t)(millis() - quietAt) > 0) verbose = false;
     serviceConsole();
     if (selfReq) { selfReq = false; runSelfTests(); }
@@ -1363,7 +1431,7 @@ static void task(void *) {
   NimBLEDevice::setSecurityAuth(true, false, true);   // bonding, no PIN, secure connections (as the S2000)
   rxSem = xSemaphoreCreateBinary();
   for (;;) {
-    if (!enabled || released) {
+    if (letGo()) {
       if (state != S_OFF && released) logf(true, "released from the pod's Settings page: adapter free for a phone");
       state = S_OFF; if (client && client->isConnected()) client->disconnect(); vTaskDelay(pdMS_TO_TICKS(500)); continue;
     }
@@ -1375,6 +1443,7 @@ static void task(void *) {
     }
     // adapter up: wait for the car (ignition on), then poll until it stops answering
     if (!probeCar()) {
+      if (letGo()) continue;                         // released while it was looking for the car
       // Remembered adapter: stay connected and wait (ignition off in our own car). Anything
       // else gets 2 minutes for a car to answer, then it's let go and ignored until restart,
       // so the pod doesn't sit on another car's adapter (they take one connection only).
@@ -1390,7 +1459,7 @@ static void task(void *) {
       }
       if (state != S_NOCAR) logf(true, "car not answering (ignition off?) - retrying");
       state = S_NOCAR; strlcpy(lastMsg, "adapter connected, car not answering (ignition off?)", sizeof(lastMsg));
-      for (int i = 0; i < 20 && client->isConnected(); i++) {
+      for (int i = 0; i < 20 && client->isConnected() && !letGo(); i++) {
         serviceConsole();
         if (dtcReq) { dtcReq = 0; dtcSet(D_FAIL, "the car isn't answering"); }
         vTaskDelay(pdMS_TO_TICKS(100));

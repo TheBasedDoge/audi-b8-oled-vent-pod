@@ -107,7 +107,7 @@ static void hLive() {
   s += ",\"lights\":"; s += lightsOn ? "true" : "false";
   s += ",\"br\":"; s += brightness;
   s += ",\"page\":"; s += page;
-  s += ",\"pages\":"; s += (int)gr::P_COUNT;
+  s += ",\"pages\":"; s += (int)gr::P_CYCLE;
   s += ",\"fps\":"; s += fps;
   s += ",\"g\":{\"imu\":"; s += hasIMU ? "true" : "false";
   s += ",\"state\":"; s += hasIMU ? gimu.state() : -1;
@@ -167,6 +167,7 @@ static void hSettingsPost() {
   S.brightDay = (uint8_t)argf("brightDay", S.brightDay, 10, 255);
   S.brightDimMin = (uint8_t)argf("brightDimMin", S.brightDimMin, 5, 255);
   S.brightDimMax = (uint8_t)argf("brightDimMax", S.brightDimMax, 5, 255);
+  if (S.brightDimMin > S.brightDimMax) { uint8_t t = S.brightDimMin; S.brightDimMin = S.brightDimMax; S.brightDimMax = t; }   // entered the wrong way round
   S.obdTrim   = argb("obdTrim", S.obdTrim);
   S.oilTrimF  = argf("oilTrimF", S.oilTrimF, -30, 30);
   S.autoAlert = argb("autoAlert", S.autoAlert);
@@ -599,12 +600,14 @@ static void hDtcGet() {
   char msg[64];
   portENTER_CRITICAL(&obd::dtcMux);
   int n = obd::dtcN; memcpy(tab, obd::dtcTab, sizeof(obd::Dtc) * n);
-  uint8_t st = obd::dtcState; uint32_t at = obd::dtcAt;
+  uint8_t st = obd::dtcState, gap = obd::dtcGap; uint32_t at = obd::dtcAt;
   strlcpy(msg, obd::dtcMsg, sizeof(msg));
   portEXIT_CRITICAL(&obd::dtcMux);
-  static const char *states[] = {"none", "reading", "read", "failed", "clearing", "cleared", "notcleared", "checking", "cameback", "unchecked"};
-  s = "{\"state\":\""; s += states[st < 10 ? st : 0];
-  s += "\",\"msg\":\""; s += jesc(msg);
+  static const char *states[] = {"none", "reading", "read", "failed", "clearing", "cleared", "notcleared", "checking", "cameback", "unchecked", "partcleared", "unsure"};
+  static_assert(sizeof(states) / sizeof(states[0]) == obd::D_STATES, "a name for every trouble-code state");
+  s = "{\"state\":\""; s += states[st < obd::D_STATES ? st : 0];
+  s += "\",\"stale\":"; s += obd::dtcStale(st) ? "true" : "false"; s += ",\"gap\":"; s += gap;
+  s += ",\"msg\":\""; s += jesc(msg);
   s += "\",\"age\":"; s += at ? String((millis() - at) / 1000) : "null";
   s += ",\"codes\":[";
   for (int i = 0; i < n; i++) {
@@ -624,7 +627,8 @@ static void hDtcPost() {
   if (obd::state != obd::S_RUN) { sendJson("{\"ok\":false,\"error\":\"The car isn't answering (ignition on, OBD connected?)\"}"); return; }
   if (obd::dtcBusy(obd::dtcState)) { sendJson("{\"ok\":false,\"error\":\"Busy: wait a moment.\"}"); return; }
   if (d == "clear") {
-    if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { sendJson("{\"ok\":false,\"error\":\"Only with the car stopped.\"}"); return; }
+    guard::Parked pk = guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], true);
+    if (pk != guard::PARKED_OK) { sendJson(pk == guard::PARKED_MOVING ? "{\"ok\":false,\"error\":\"Only with the car stopped.\"}" : "{\"ok\":false,\"error\":\"No speed reading from the car just now. Try again in a few seconds.\"}"); return; }
     obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
   } else { obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1; }
   sendJson("{\"ok\":true}");

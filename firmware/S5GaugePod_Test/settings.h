@@ -103,6 +103,7 @@ static void settingsLoad(Preferences &p) {
   auto warmOk = [](float &v, float def) { if (!(v >= 60 && v <= 250)) v = def; };
   warmOk(S.warmOilF, WARM_OIL_F); warmOk(S.warmCltF, WARM_CLT_F); warmOk(S.warmClutchF, WARM_CLUTCH_F);
   warmOk(S.warmGbxF, WARM_GBX_F); warmOk(S.warmDiffF, WARM_DIFF_F);
+  if (S.brightDimMin > S.brightDimMax) { uint8_t t = S.brightDimMin; S.brightDimMin = S.brightDimMax; S.brightDimMax = t; }   // entered the wrong way round
   if (strlen(S.apPass) < 8) strlcpy(S.apPass, WIFI_AP_PASS, sizeof(S.apPass));
 }
 

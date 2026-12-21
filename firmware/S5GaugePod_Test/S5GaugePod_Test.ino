@@ -9,7 +9,7 @@
 //    SENSOR_MPX4250 : NXP MPX4250AP, 5 V ratiometric            -> 68k/100k -> A0 / A1
 //
 //  What's in here (ENGINEERING.md has the full description):
-//    1. Display: CO5300 panel (SH8601 or auto-detect: config.h LCD_PANEL). Eleven pages drawn by
+//    1. Display: CO5300 panel (SH8601 or auto-detect: config.h LCD_PANEL). Twelve pages and Settings, drawn by
 //       gauge_render.h - the same code the browser preview runs, so docs/screen-mockup.html
 //       shows what this screen shows
 //    2. I2C: scans the shared bus; anything missing is shown in amber under the S badge at boot
@@ -777,9 +777,17 @@ static void toast(const char *msg, uint32_t ms = 1200) {
 }
 
 // ---- Settings page: open / close, and what its rows and buttons do
+// The page under Settings (or the page itself): what a warning, a pull summary or a launch comes back to.
+// Settings isn't one of the pages you swipe through, so it can't be a page to return to.
+static int basePage() { return page == gr::P_SETTINGS ? setFrom : page; }
 static void openSettings() {
   if (page == gr::P_SETTINGS) return;
   setFrom = page; setFromAuto = autoPaged; setView = 0; setTouchAt = millis();
+  // opened over a page the pod had popped up (a warning, the pull summary, a launch): closing goes to
+  // the page from before that, and the pop-up's own way back is called off (it would close Settings)
+  int under = alertFrom >= 0 ? alertFrom : launchFrom >= 0 ? launchFrom : pullFrom;
+  if (under >= 0) { setFrom = under; setFromAuto = true; }
+  alertFrom = launchFrom = pullFrom = -1; pullUntil = 0;
   page = gr::P_SETTINGS; autoPaged = true;               // not remembered for the next start
   Serial.println(F("[settings] open"));
 }
@@ -797,7 +805,8 @@ static void dtcRead() {
 // Engine running is fine (Mode 04 is accepted with it running on this car); moving isn't.
 static bool dtcClear() {
   if (obd::state != obd::S_RUN || obd::released) { toast("OBD NOT CONNECTED", 2500); return false; }
-  if (obd::fresh(obd::F_KMH, 3000) && obd::val[obd::F_KMH] > 3) { toast("STOP THE CAR TO CLEAR", 2500); return false; }
+  guard::Parked pk = guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], true);   // (the OBD task asks the speed again)
+  if (pk != guard::PARKED_OK) { toast(pk == guard::PARKED_MOVING ? "STOP THE CAR TO CLEAR" : "NO SPEED: TRY AGAIN", 2500); return false; }
   obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
   Serial.println(F("[settings] clearing trouble codes"));
   return true;
@@ -811,13 +820,13 @@ static void settingsTouch(uint8_t type, int x, int y) {
   if (setView == 0 && ev.type == 1) {
     int r = gr::settingsRow(ev.x, ev.y);
     if (r == 0) {
-      obd::released = !obd::released;
-      toast(obd::released ? "OBD RELEASED FOR YOUR PHONE" : "OBD RECONNECTING", 2500);
+      obd::setReleased(!obd::released);
+      toast(obd::released ? "OBD FREE FOR A PHONE" : "OBD RECONNECTING", 2500);
       Serial.printf("[settings] OBD %s\n", obd::released ? "released" : "reconnecting");
     } else if (r == 1) {
       setView = 1;
       uint8_t st = obd::dtcState;
-      if (!obd::dtcBusy(st) && (st == obd::D_NONE || millis() - obd::dtcAt > 30000)) dtcRead();
+      if (!obd::dtcBusy(st) && (obd::dtcStale(st) || millis() - obd::dtcAt > 30000)) dtcRead();
     } else if (r == 2) {
       S.autoWarm = !S.autoWarm; settingsSave(prefs);
       Serial.printf("[settings] Warm-up page on a cold start: %s\n", S.autoWarm ? "on" : "off");
@@ -1077,7 +1086,8 @@ static void watchStep(uint32_t now) {
     if (act == wu::GO_WARM) {
       gWarmUserMoved = false;
       Serial.printf("[warm] oil %.0f F, under %.0f: to the Warm-up page\n", in.oil, S.warmOilF);
-      setPage(gr::P_WARM, false);
+      if (page == gr::P_SETTINGS) { setFrom = gr::P_WARM; setFromAuto = true; }   // once you close Settings
+      else setPage(gr::P_WARM, false);
     } else if (act == wu::GO_BACK) {
       Serial.printf("[warm] oil warm: back to page %d\n", userPage);
       setPage(userPage, false);
@@ -1102,7 +1112,7 @@ static void watchStep(uint32_t now) {
       healthPend[healthPendN++] = health::make(p, amb, in.oil, in.clt, odo, clockOk ? (uint32_t)time(nullptr) : 0, now, bootNo, fromObd);
     }
     if (S.autoPull && alertOn < 0 && launchFrom < 0) {   // the summary for a few seconds, then back (not after a launch: Perf stays)
-      if (page != gr::P_PULL) { pullFrom = page; setPage(gr::P_PULL, false); }
+      if (page != gr::P_PULL) { pullFrom = basePage(); setPage(gr::P_PULL, false); }
       pullUntil = now + 8000;
     }
   }
@@ -1128,7 +1138,7 @@ static void watchStep(uint32_t now) {
     bool steady = held && now - winAt >= 500 && rMax - rMin < 600;      // a blip of the throttle isn't steady
     gStaged = steady;                                                    // the Perf page says STAGED
     if (S.autoLaunch && steady && launchFrom < 0 && alertOn < 0 && page != gr::P_PERF) {
-      launchFrom = pullFrom >= 0 ? pullFrom : page;
+      launchFrom = pullFrom >= 0 ? pullFrom : basePage();
       pullUntil = 0; pullFrom = -1;
       setPage(gr::P_PERF, false);
       ranAt = 0; offSince = 0;
@@ -1159,7 +1169,7 @@ static void watchStep(uint32_t now) {
       const watch::Alarm &a = gWatch.a[top];
       Serial.printf("[warn] %s (%s%s)\n", a.text, a.sev >= 2 ? "red" : "amber", a.quiet ? ", banner only" : "");
       if (S.autoAlert && page != a.page && !a.quiet) {
-        if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : page);
+        if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : basePage());
         pullUntil = 0; pullFrom = -1; launchFrom = -1;
         setPage(a.page, false);
       }
@@ -1178,7 +1188,7 @@ static void watchStep(uint32_t now) {
       if (a.sev > popSev || (popQuiet && !a.quiet)) {
         alertPopAt = now;
         if (S.autoAlert && page != a.page) {
-          if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : page);
+          if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : basePage());
           pullUntil = 0; pullFrom = -1; launchFrom = -1;
           setPage(a.page, false);
         }
@@ -1275,7 +1285,7 @@ static void renderFrame(uint32_t now) {
     static char msg[64], info[64];
     d.setView = setView;
     int st = obd::state;
-    if (obd::released) { d.setObd = "RELEASED"; d.setObdTone = 2; }
+    if (obd::released) { d.setObd = st == obd::S_OFF ? "RELEASED" : "RELEASING"; d.setObdTone = 2; }   // RELEASED once it has let go
     else if (st == obd::S_RUN) { d.setObd = "CONNECTED"; d.setObdTone = 1; }
     else if (st == obd::S_NOCAR) { d.setObd = "NO CAR"; d.setObdTone = 0; }
     else if (st == obd::S_OFF) { d.setObd = "OFF"; d.setObdTone = 0; }
@@ -1287,8 +1297,8 @@ static void renderFrame(uint32_t now) {
     d.setDtcState = obd::dtcState;
     strlcpy(msg, obd::dtcMsg, sizeof(msg));
     portEXIT_CRITICAL(&obd::dtcMux);
-    d.setDtcN = (d.setDtcState == obd::D_NONE || (d.setDtcState == obd::D_FAIL && !obd::dtcAt)) ? -1 : n;
-    d.setDtc = codes; d.setDtcMsg = msg;
+    d.setDtcN = obd::dtcStale(d.setDtcState) ? -1 : n;   // not "NONE" when the last read wasn't answered
+    d.setDtc = codes; d.setDtcMsg = msg; d.setDtcGap = obd::dtcGap;
     snprintf(info, sizeof(info), "WI-FI %s \302\267 FIRMWARE %s", S.wifiOn ? S.apSsid : "OFF", FW_VERSION);
     d.setInfo = info;
   }
@@ -1971,7 +1981,7 @@ void loop() {
     else if (c == 'd') { if (hasADS) { gDemo = !gDemo; Serial.printf("[cmd] demo %s\n", gDemo ? "ON" : "OFF"); } }
     else if (c == 's') i2cScan();
     else if (c >= '1' && c <= '0' + gr::P_CYCLE) setPage(c - '1');
-    else if (c == 'n') setPage(page + 1);
+    else if (c == 'n') setPage(basePage() + 1);
     else if (c == 'l') { forceNight = !forceNight; Serial.printf("[cmd] night face %s\n", forceNight ? "forced ON" : "follows headlights"); }
     else if (c == 'f') { fastLog = !fastLog; Serial.printf("[cmd] fast log %s\n", fastLog ? "ON (50 Hz)" : "OFF"); }
     else if (c == 'w') { S.wifiOn = !S.wifiOn; settingsSave(prefs); Serial.printf("[cmd] Wi-Fi %s after a restart\n", S.wifiOn ? "ON" : "OFF"); }
@@ -1986,7 +1996,9 @@ void loop() {
   //      up = Settings (its own touches: settingsTouch)
   TouchEv ev;
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
-    if (page == gr::P_SETTINGS) { settingsTouch(ev.type, ev.x, ev.y); continue; }   // (no re-zero or peak reset from there)
+    // (a big warning pop-up covers Settings too: then a tap is for the warning, not for a button under it)
+    bool popUp = alertOn >= 0 && (int32_t)(millis() - alertPopAt) < ALERT_POP_MS && (ev.type == 1 || ev.type == 5);
+    if (page == gr::P_SETTINGS && !popUp) { settingsTouch(ev.type, ev.x, ev.y); continue; }   // (no re-zero or peak reset from there)
     if (ev.type == 6) { openSettings(); continue; }                 // swipe up: Settings
     if (ev.type == 7) continue;
     if (ev.type == 2 && page == gr::P_GFORCE) { gReqGLevel = true; toast("LEVELLING - HOLD STILL"); Serial.println(F("[touch] long press -> G-meter re-level")); }
@@ -2018,15 +2030,17 @@ void loop() {
   }
   STAGE(3);
   // ---- Settings: back to your page after a minute untouched (not while codes are being read or
-  //      cleared), and a code request the car never answered gives up after 25 s
+  //      cleared), and a code request the car never answered gives up after 40 s. The times are compared
+  //      signed: a touch handled just above is stamped later than `now`, and unsigned that read as 49 days
+  //      ago (Settings closed itself, or a read gave up at once, on an unlucky millisecond)
   {
     uint8_t dst = obd::dtcState;
     bool busy = obd::dtcBusy(dst);
-    if (page == gr::P_SETTINGS && !busy && now - setTouchAt > 60000) closeSettings();
-    if (busy && dtcAskAt && now - dtcAskAt > 30000) {
+    if (page == gr::P_SETTINGS && !busy && (int32_t)(now - setTouchAt) > 60000) closeSettings();
+    if (busy && dtcAskAt && (int32_t)(now - dtcAskAt) > 40000) {
       obd::dtcReq = 0; dtcAskAt = 0;
-      if (dst == obd::D_CHECKING) obd::dtcSet(obd::D_UNCHECKED, "the check got no answer");
-      else obd::dtcSet(dst == obd::D_CLEARING ? obd::D_CLEARFAIL : obd::D_FAIL, "no answer");
+      if (dst == obd::D_READING) obd::dtcSet(obd::D_FAIL, "no answer");
+      else obd::dtcSet(obd::D_UNSURE, "no answer");
     }
   }
   // ---- requests from the web UI (it runs on another core)
@@ -2065,7 +2079,7 @@ void loop() {
     }
   }
 #endif
-  if (web::reqPage)   { setPage(page + web::reqPage); web::reqPage = 0; }
+  if (web::reqPage)   { setPage(basePage() + web::reqPage); web::reqPage = 0; }
   if (web::reqClock)  { uint32_t e = web::reqClock; web::reqClock = 0; setClock(e); }
   {                                              // the car's clock (steering module): learn the time zone, or set the clock
     static uint16_t seenCar = 0;

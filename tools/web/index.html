@@ -644,7 +644,7 @@ section[hidden] { display: none; }
       ["Logging", d.log.open ? `${d.log.file || "starting"}, ${(d.log.bytes / 1024).toFixed(0)} KB` : (!d.log.on ? "off" : d.log.held ? "stopped until the next engine start" : "waiting for the engine")],
       ["Frame rate", d.perf ? `${d.perf.fps} fps (unchanged frames are skipped), longest pause ${d.perf.gap} ms` : "--"],
       ["Sender", `${d.vsig.toFixed(3)} V, zero ${d.zero.toFixed(3)} V`],
-      ["Display", `page ${d.page + 1} of ${d.pages}, ${d.lights ? "headlights on" : "daylight"}, brightness ${d.br}`],
+      ["Display", `${d.page < d.pages ? `page ${d.page + 1} of ${d.pages}` : "the Settings page"}, ${d.lights ? "headlights on" : "daylight"}, brightness ${d.br}`],
       ["G-meter", gText(d.g)],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
     if (tab === "set") { renderCal(d); renderG(d.g); }
@@ -1020,17 +1020,23 @@ section[hidden] { display: none; }
     const ago = d.age == null ? "" : `, read ${d.age < 90 ? d.age + " s" : Math.round(d.age / 60) + " min"} ago.`;
     const left = d.codes.filter(c => c.kind !== 2).length, perm = d.codes.length - left;
     $("dtc-status").textContent = busy ? ({ reading: "Reading the codes…", clearing: "Clearing…", checking: "Cleared; reading them again to check…" })[d.state] :
-      d.state === "failed" ? "Not read: " + d.msg + "." : d.state === "notcleared" ? "Not cleared: " + d.msg + ". Nothing was changed." :
+      d.state === "failed" ? "Not read: " + d.msg + "." : d.state === "notcleared" ? "Not cleared: " + d.msg + ". The codes are still there." :
       d.state === "cleared" ? (perm ? `Cleared and checked. ${perm} permanent code${perm > 1 ? "s stay" : " stays"} until the car's own test passes.` : "Cleared and checked: no codes left.") :
       d.state === "cameback" ? `Cleared, but ${left} code${left > 1 ? "s" : ""} came straight back: the fault is still there.` :
+      d.state === "partcleared" ? `One module refused: ${left} code${left > 1 ? "s are" : " is"} still there.` :
       d.state === "unchecked" ? "Cleared, but the check read got no answer: read them again." :
+      d.state === "unsure" ? "No answer to the clear or the check, so it may or may not have cleared: read them again." :
       d.age == null ? "" : (d.codes.length ? `${d.codes.length} code${d.codes.length > 1 ? "s" : ""}` : "No codes") + ago;
+    if (!busy && !d.stale && d.gap) $("dtc-status").textContent += (d.gap & 1 ? " The gearbox didn't answer, so this is the engine only." : "") + (d.gap & 2 ? " The engine didn't answer about pending codes." : "");
+    if (!busy && d.stale && d.codes.length) $("dtc-status").textContent += ` The list is from the last good read${ago ? ago.slice(1) : "."}`;
     if (dtcClearing && !busy) {
       dtcClearing = false;
       if (d.state === "cleared") toast(perm ? "Cleared (permanent codes stay)" : "Codes cleared and checked");
       else if (d.state === "cameback") toast("Cleared, but codes came back");
       else if (d.state === "notcleared") toast("Not cleared: " + d.msg);
+      else if (d.state === "partcleared") toast("One module refused: codes are left");
       else if (d.state === "unchecked") toast("Cleared, not checked");
+      else if (d.state === "unsure") toast("No answer: read the codes again");
     }
     $("dtc-list").innerHTML = !busy && d.codes.length ? `<div class="cwrap"><table class="cands"><thead><tr><th>Code</th><th>What it is</th><th>Kind</th><th>Module</th></tr></thead><tbody>` +
       d.codes.map(c => `<tr><td><b>${esc(c.code)}</b></td><td>${c.name ? esc(c.name.charAt(0) + c.name.slice(1).toLowerCase()) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi"}</td><td>${DTC_KIND[c.kind] || ""}</td><td>${DTC_ECU[c.ecu] || ""}</td></tr>`).join("") +

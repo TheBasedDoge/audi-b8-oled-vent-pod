@@ -288,9 +288,9 @@ static bool parseMode06Mask(const char *reply, uint8_t base, uint32_t &mask) {
 // then two bytes per code ("430203020171" = 2 codes, P0302 and P0171), several frames joined, maybe
 // one line per ECU. A code is kept as its two raw bytes: P0302 = 0x0302, P2187 = 0x2187,
 // U0100 = 0xC100 (the top two bits say P C B U). 0000 is padding. Returns how many codes (each once),
-// 0 for "none" (a "43 00" reply, or NO DATA), -1 if nothing usable came back.
+// 0 for "none" (a "43 00" reply), -1 if nothing usable came back. NO DATA is -1 too: on CAN a module
+// with no codes says so (43 00), so silence means it wasn't read, not that it's clean.
 static int parseDtcs(const char *reply, uint8_t mode, uint16_t *out, int maxOut) {
-  if (classify(reply) == NODATA) return 0;
   char joined[480];
   joinFrames(reply, joined, sizeof(joined));
   const uint8_t want = (uint8_t)(0x40 + mode);
@@ -317,18 +317,22 @@ static int parseDtcs(const char *reply, uint8_t mode, uint16_t *out, int maxOut)
   }
   return any ? n : -1;
 }
-// Mode 04 (clear): true if any ECU said yes ("44"); a refusal is "7F 04 xx" (22: conditions not
-// right, e.g. the engine running)
-static bool clearOk(const char *reply) {
+// Mode 04 (clear), sent to every OBD module at once, so there can be several answers: "44" = done,
+// "7F 04 78" = wait, still working on it, "7F 04 xx" = refused (22: conditions not right, e.g. the
+// engine running). Counts each kind; all 0 = nobody answered.
+struct ClearReply { int yes = 0, no = 0, wait = 0; };
+static ClearReply parseClear(const char *reply) {
+  ClearReply c;
   char joined[160];
   joinFrames(reply, joined, sizeof(joined));
   for (const char *p = joined; *p; ) {
     char line[64]; int L = 0;
     while (*p && *p != '\r' && *p != '\n') { if (hexv(*p) >= 0 && L < (int)sizeof(line) - 1) line[L++] = *p; p++; }
     while (*p == '\r' || *p == '\n') p++;
-    if (L >= 2 && line[0] == '4' && line[1] == '4') return true;
+    if (L >= 2 && line[0] == '4' && line[1] == '4') c.yes++;
+    else if (L >= 6 && line[0] == '7' && line[1] == 'F' && line[2] == '0' && line[3] == '4') { if (line[4] == '7' && line[5] == '8') c.wait++; else c.no++; }
   }
-  return false;
+  return c;
 }
 
 }  // namespace obdp

@@ -143,7 +143,7 @@ void g_settings(int view) {
   dat.setDtcN = 3; dat.setDtc = demoCodes; dat.setDtcState = 2; dat.setDtcMsg = "3 codes";
   if (view == 3) { dat.setDtcN = 0; dat.setDtcState = 5; dat.setDtcMsg = "cleared, checked: no codes"; }
   if (view == 4) { dat.setDtcN = 1; dat.setDtcState = 8; dat.setDtcMsg = "1 code came back"; }
-  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.3.1";
+  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.3.2";
 }
 static uint16_t WFACE[W * H];
 static int wfaceKey = -1;

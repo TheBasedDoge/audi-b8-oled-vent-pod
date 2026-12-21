@@ -1,4 +1,4 @@
-// Desktop test for trouble codes: obd_parse.h parseDtcs / clearOk and dtc_names.h.
+// Desktop test for trouble codes: obd_parse.h parseDtcs / parseClear and dtc_names.h.
 // build: g++ -std=c++17 -O1 -Ifirmware/S5GaugePod_Test tools/dtc_test.cpp -o dtc_test && ./dtc_test
 #include <stdio.h>
 #include <string.h>
@@ -18,7 +18,7 @@ static bool codes(const char *reply, uint8_t mode, const char *want) {
 int main() {
   printf("1. Mode 03 / 07 / 0A replies\n");
   expect(codes("4300\r\r>", 3, ""), "no codes (43 00)");
-  expect(codes("NO DATA\r\r>", 7, ""), "NO DATA = none");
+  expect(codes("NO DATA\r\r>", 7, "none-answered"), "NO DATA = not answered, never \"none\"");
   expect(codes("430203020171\r", 3, "P0302 P0171"), "two codes with a count byte (CAN)");
   expect(codes("4301C100\r", 3, "U0100"), "a network code (U0100)");
   expect(codes("47010302\r", 7, "P0302"), "pending (47)");
@@ -30,10 +30,13 @@ int main() {
   expect(codes("7F0311\r", 3, "none-answered"), "a refusal = nothing usable");
   expect(codes("43010302\r", 7, "none-answered"), "a 43 line when asking 07: not this mode");
   printf("2. Mode 04 replies\n");
-  expect(obdp::clearOk("44\r\r>"), "44 = cleared");
-  expect(obdp::clearOk("44\r44\r\r>"), "two modules said yes");
-  expect(!obdp::clearOk("7F0422\r\r>"), "7F 04 22 (engine running) = refused");
-  expect(!obdp::clearOk("NO DATA\r>"), "no answer = not cleared");
+  auto cl = [](const char *r, int y, int n, int w) { obdp::ClearReply c = obdp::parseClear(r); return c.yes == y && c.no == n && c.wait == w; };
+  expect(cl("44\r\r>", 1, 0, 0), "44 = cleared");
+  expect(cl("44\r44\r\r>", 2, 0, 0), "two modules said yes");
+  expect(cl("44\r7F0422\r\r>", 1, 1, 0), "one yes, one refusal");
+  expect(cl("7F0478\r44\r\r>", 1, 0, 1), "7F 04 78 = wait, then yes");
+  expect(cl("7F0422\r\r>", 0, 1, 0), "7F 04 22 (engine running) = refused");
+  expect(cl("NO DATA\r>", 0, 0, 0), "no answer = neither");
   printf("3. names\n");
   char c[8];
   dtcn::text(0x0302, c); expect(!strcmp(c, "P0302"), "0x0302 -> P0302");

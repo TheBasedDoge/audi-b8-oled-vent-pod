@@ -7,7 +7,7 @@
 
 // Firmware version: shown on the boot screen, in the serial log and on the web page's Settings tab
 // (Firmware update). Raise it with every build that goes into the car; ENGINEERING.md (Version history) lists what changed.
-#define FW_VERSION "1.3.1"
+#define FW_VERSION "1.3.2"
 
 // The board in the Arduino IDE must be "ESP32S3 Dev Module" (Tools > Board > esp32), with
 // PSRAM: OPI PSRAM, Flash Size: 16MB, Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS),
@@ -143,7 +143,7 @@
 #define MEDIAN_SAMPLES   5       // median of the last N samples first: drops single bad readings (loose contacts)
 #define SENSOR_MIN_V     0.10f   // signal outside this window for 0.2 s = wiring fault ("CHECK SENSOR WIRING")
 #define SENSOR_MAX_V     4.95f
-#define START_PAGE       0       // 0 Boost, 1 Overview, 2 Temps, 3 Engine, 4 System, 5 G-force, 6 Perf, 7 Gears, 8 Fuel, 9 Heat, 10 Pull (last page is remembered)
+#define START_PAGE       0       // 0 Boost, 1 Overview, 2 Temps, 3 Warm-up, 4 Engine, 5 System, 6 G-force, 7 Perf, 8 Gears, 9 Fuel, 10 Heat, 11 Pull (last page is remembered)
 #define PERF_OBD_LAG_MS  120     // how late OBD road speed is, ms (performance timers; also in Settings)
 #define PEAK_HOLD_S      8       // peak telltales on the dials fall back this many seconds after a pull (0 = until the peak is reset)
 #define WARM_OIL_F       170     // "NOT WARM" until the oil reaches this (degF, as shown, after the oil offset)
