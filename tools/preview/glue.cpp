@@ -114,12 +114,27 @@ void g_extra(int drive, float tSec, float lat, float lon, int gear, int gcal, in
     dat.tgtPsi = NOV;
   }
 }
-// Warning banner across the top of every page (the firmware's warnings), on / red
-// a warning: big pop-up (big 0..1, pulse 0..1), then the banner
-void g_alert(int on, int red, float big, float pulse) {
-  dat.alertText = on ? (red ? "CAT 1 1790\xc2\xb0" "F" : "INTAKE 152\xc2\xb0" "F") : ""; dat.alertRed = red != 0;
-  dat.alertTitle = red ? "CATALYST" : "INTAKE"; dat.alertValue = red ? "1790" : "152"; dat.alertUnit = "\xc2\xb0" "F";
-  dat.alertNote = red ? "BANK 1" : ""; dat.alertBig = on ? big : 0; dat.alertPulse = pulse;
+// A warning, as watch.h words it (0 = none): the big pop-up, then the banner. Quiet ones are banner only.
+#define DEGF "\xc2\xb0" "F"
+static const struct { const char *text, *title, *value, *unit, *note; bool red, quiet; } WARNS[] = {
+  {"LOW SIDE FUEL 48 PSI", "LOW SIDE", "48", "PSI", "FUEL, USUALLY 75", false, false},
+  {"FUEL PUMP 410 PSI", "FUEL PUMP", "410", "PSI", "AT IDLE, TARGET 530", false, false},
+  {"HEAT SOAK 182" DEGF, "HEAT SOAK", "182", DEGF, "INTAKE", false, true},
+  {"CHECK ENGINE LIGHT", "CHECK ENGINE", "", "", "1 CODE: SWIPE UP", false, false},
+  {"INTAKE 152" DEGF, "INTAKE", "152", DEGF, "", false, false},
+  {"COOLANT 232" DEGF, "COOLANT", "232", DEGF, "", true, false},
+  {"KNOCK -4.5\xc2\xb0 CYL 2", "KNOCK", "-4.5", "\xc2\xb0", "CYLINDER 2", true, false},
+  {"LEAN AFR 14.1 BANK 2", "LEAN", "14.1", "AFR", "TARGET 12.4, BANK 2", true, false},
+  {"FUEL PUMP 1400 PSI", "FUEL PUMP", "1400", "PSI", "TARGET 2175", true, false},
+  {"CAT 1 1860" DEGF, "CATALYST", "1860", DEGF, "BANK 1", true, false},
+  {"BOOST FELL: BELT?", "BELT SLIP?", "", "", "", true, false},
+};
+void g_alert(int n, int big) {
+  bool on = n >= 1 && n <= (int)(sizeof(WARNS) / sizeof(WARNS[0]));
+  auto &w = WARNS[on ? n - 1 : 0];
+  dat.alertText = on ? w.text : ""; dat.alertRed = on && w.red;
+  dat.alertTitle = w.title; dat.alertValue = w.value; dat.alertUnit = w.unit; dat.alertNote = w.note;
+  dat.alertBig = on && big && !w.quiet ? 1.0f : 0.0f; dat.alertPulse = 0;
 }
 
 // Warm-up page: the readings, the time and miles since the engine started, the outside temperature,
