@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.3.4 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.3.5 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -361,8 +361,8 @@ The Temps, Engine, System and Overview pages use these as soon as they arrive. U
 | Coolant | 230 °F (red) | Temps |
 | Boost | at the red zone (`redPsi`), red | Boost |
 | Oil | 260 °F amber, 280 °F red | Overview |
-| Intake after the intercooler | 150 °F, only when moving above 15 km/h and running for a minute (heat soak at a stop has its own, below) | Temps |
-| Heat soak | intake 170 °F or more for 10 s while stopped or crawling (up to 15 km/h), after a minute running; **banner only**, clears under 160 °F. The hottest logged stop reached 156 °F | Temps |
+| Intake after the intercooler | 150 °F, only when moving above 15 km/h and running for a minute (heat soak at a stop has its own, below). After a stop with the intake that hot it gets 90 s of driving to cool first | Temps |
+| Heat soak | intake 170 °F or more for 10 s while stopped or crawling (up to 15 km/h), after a minute running; **banner only**, stays while it cools for up to 90 s after moving off, clears under 160 °F. The hottest logged stop reached 156 °F | Temps |
 | Battery | below 12.0 V or above 15.2 V, after 90 s running | System |
 | Knock | New retard under real load (more than 8 psi, or the pedal at 80 % or more) with a steady foot (the pedal past 40 % for a second, at 60 % or more), and not lifting off (the pedal under 40 %, boost falling faster than 20 psi a second, or more than 4 psi under its highest of the last half second). Part-throttle tip-ins in the low gears read −3 to −5.6° on cylinder 6 again and again (logs 36–48), never with the foot held down, and a lift reads knock as boost falls away; neither counts: −3° on any cylinder amber, −4.5° red, at once. The ECU holds a cylinder's retard and eases it off slowly, so only retard that gets worse under load counts; a value carried over from part throttle doesn't (the S5 shows −5.6° on cylinder 6 in 1st-gear tip-ins at 0–5 psi, again and again: most likely the knock sensor hearing the driveline) | Fuel |
 | Lean | AFR 1.0 or more leaner than the ECU commands, after 1 s on boost (above 3 psi) with the pedal at 50 %+, red. Readings of 20+ (29.4 is the wideband in a fuel cut) don't count: at light boost the 3.0T runs 14.7 on purpose, and the AFR is polled about once a second, so the first reading after a tip-in is from before it | Fuel |
@@ -373,8 +373,8 @@ The Temps, Engine, System and Overview pages use these as soon as they arrive. U
 | Check engine light | the light coming on, or another code being stored while it's on: pop-up. Already on when the drive starts: banner only. Shown for 20 s; swipe up while it shows opens the trouble codes | (stays put) |
 | Injector duty | 90 % | Fuel |
 | Catalyst | 1800 °F amber, 1850 °F red, for 5 s (the ECU's modelled temperature; hard pulls on this car reach about 1750 °F, which is normal) | Heat |
-| Belt slip | boost falling while RPM rises in the same gear (red) | Pull |
-| Underboost | 1.5 psi or more below this car's usual boost at the same RPM (amber) | Pull |
+| Belt slip | boost falling while RPM rises in the same gear (red), unless the ECU cut its own request | Pull |
+| Underboost | 1.5 psi or more below this car's usual boost at the same RPM, or below what the ECU asked for if that's less (amber) | Pull |
 
 The lean, catalyst and fuel pump limits were recalibrated on two drives (`log_0007`, `log_0008`): the first versions raised about 25 false warnings across them, the current ones none, while still catching the real cases in `tools/watch_test.cpp`. `tools/watch_replay.cpp` replays any log through the watcher and prints the warnings and pull summaries it would have shown: `./watch_replay log_0008.csv`.
 
@@ -384,7 +384,7 @@ AFR readings taken during a gear change don't count for the lean warning or the 
 
 **Pulls.** A pull starts at 80 % pedal or more with the sender above 2 psi and ends 0.4 s after the pedal drops below 50 %. It counts if it lasted 1.5 s and peaked at 5 psi or more. The lift-off isn't included. Each one fills the Pull page and the *Last pull* card, the last 10 are listed on the web page, and a `[pull]` line goes to the serial log. With *Show the pull summary* on, the pod shows the Pull page for 8 s after each pull, then goes back.
 
-**Usual boost and belt slip.** The ECU asks for about 17.8 psi that this pulley can't reach at high RPM, so comparing against the target would flag every pull. Instead the pod learns this car's own boost at full pedal (85 %+, 2nd gear and up) in 500 rpm steps from 2,500 to 7,500 rpm, saved to flash. Once a step has 3 pulls, each new pull is compared with it: 1.5 psi or more below usual is flagged as underboost. A pull that looks wrong is learned from only slowly, so one bad day doesn't become the new normal. Belt slip is boost dropping 1.5 psi below its best in that gear while RPM keeps rising by 400 or more: a supercharger belt that slips loses boost as the revs climb. `tools/watch_test.cpp` checks the warnings, pull detection, learning and slip on simulated drives.
+**Usual boost and belt slip.** The ECU asks for about 17.8 psi that this pulley can't reach at high RPM, so comparing against the target would flag every pull. Instead the pod learns this car's own boost at full pedal (85 %+, 2nd gear and up) in 500 rpm steps from 2,500 to 7,500 rpm, saved to flash. Once a step has 3 pulls, each new pull is compared with it: 1.5 psi or more below usual is flagged as underboost. Where the ECU asks for less than the usual boost (a cold engine, a torque limit) the pull is compared with the request instead: 11 psi with 10 asked for is fine even if 15 is usual. If that leaves nothing to compare, the Pull page says ECU ASKED FOR LESS, and those bands aren't learned or kept for the Health trend. (Five pulls on 2026-10-21 and -22 were marked up to 7.6 psi low this way, and log_0003 raised a red belt slip warning with 7.7 psi asked for and 8.1 made.) A belt slip needs a target read after the boost began to fall. A pull that looks wrong is learned from only slowly, so one bad day doesn't become the new normal. Belt slip is boost dropping 1.5 psi below its best in that gear while RPM keeps rising by 400 or more: a supercharger belt that slips loses boost as the revs climb. `tools/watch_test.cpp` checks the warnings, pull detection, learning and slip on simulated drives.
 
 ### ECU boost target
 
@@ -521,6 +521,8 @@ The pod loses power with the ignition, so it never sees a drive finish. Instead,
   - Clearing also resets the readiness monitors, so an emissions inspection has to wait for them to run again. A request the car never answers gives up after 40 s.
 - **Warm up page**: the Warm-up page on a cold start, on or off (the same setting as the web page's).
 - The footer has the Wi-Fi network name and the firmware version.
+
+**Check engine history** (`cel.h`, the OBD tab's card, `/api/cel`). When `0101` says the engine has stored a code (or another one), the OBD task reads the codes and the ECU's freeze frame once and the pod keeps them, the last 20, in `/ffat/cel.bin`: date, miles, log number, whether the light was on, the codes, the freeze frame (Mode 02: `020200` says which code it belongs to, `020000` and on which readings there are, then up to 21 of them) and the pod's own readings at that moment (low side pressure and intake after the intercooler aren't in a standard freeze frame). Reading only. It takes a few seconds, so never on boost; it retries every 30 s, five times. The same codes at the next key-on aren't saved again; two readings in a row without codes mark the entry as gone, and the same code after that is a new entry. A clear from the pod waits until the codes have been saved. If a code was already stored when the pod first looked, the entry says so. **Not seen on the car yet**: whether this ECU answers Mode 02 is not known (without it the codes and the pod's own readings are still kept). Checked with a simulated car in `tools/dtc_flow_test.cpp` and `tools/cel_test.cpp`.
 
 The web page's OBD tab has the same codes, read and clear (`/api/dtc`), and says when the pod has released the adapter.
 
@@ -711,6 +713,14 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.3.5 (2026-12-21)
+
+- **Check engine history**: when the engine stores a code, the pod keeps the codes, the ECU's freeze frame and its own readings, with the date and log number. They stay after a clear. On the web page's OBD tab.
+- Fixed: a pull where the ECU asked for less boost (cold engine, torque limit) was called *BOOST LOW*, and a request cut mid-pull *BELT SLIP?*.
+- Fixed: driving off after a hot stop turned the heat soak banner into the full intake warning after 3 s. The intake now gets 90 s to cool.
+- Fixed: with the check engine message up over Settings, swiping up did nothing. It goes to the codes.
+- Fixed: the web page's Low side and Fuel pump tiles go amber at a standstill at the same limits as the pod.
 
 ### 1.3.4 (2026-12-21)
 

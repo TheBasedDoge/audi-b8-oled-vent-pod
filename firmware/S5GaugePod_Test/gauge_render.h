@@ -1681,6 +1681,7 @@ static void pullDynamic(const Cfg &k, const Data &d) {
   char t[12];
   if (p->slip) label(C24, "BELT SLIP?", C, C + 178, kRed);
   else if (has(p->vsNormal) && p->vsNormal <= -1.5f) label(C24, cat(s, "BOOST LOW  ", fmt(t, p->vsNormal, 1)), C, C + 178, kAmber);
+  else if (p->held) label(C16, "ECU ASKED FOR LESS", C, C + 178, kGrey);
   else if (!has(p->vsNormal)) { char n[4] = {(char)('0' + (p->normalPulls > 9 ? 9 : p->normalPulls)), 0}; label(C16, cat(s, "LEARNING ", n, " OF 3"), C, C + 178, kGrey); }
 }
 

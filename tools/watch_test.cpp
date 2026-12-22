@@ -152,7 +152,9 @@ int main() {
   for (float e = 0; e < 5; e += 0.05f) { In in = base(); in.kmh = 0; in.iat = 155; w.step(in); T += 0.05f; }
   expect(!w.a[A_IAT].on, "155 F parked: no warning");
   for (float e = 0; e < 5; e += 0.05f) { In in = base(); in.iat = 155; w.step(in); T += 0.05f; }
-  expect(w.a[A_IAT].on && w.a[A_IAT].sev == 1, "155 F moving: amber");
+  expect(!w.a[A_IAT].on, "155 F just after moving off: not yet (it gets 90 s to cool)");
+  for (float e = 0; e < 90; e += 0.05f) { In in = base(); in.iat = 155; w.step(in); T += 0.05f; }
+  expect(w.a[A_IAT].on && w.a[A_IAT].sev == 1, "still 155 F after 90 s on the move: amber");
   printf("8. red beats amber\n");
   for (float e = 0; e < 4; e += 0.05f) { In in = base(); in.iat = 155; in.clt = 235; w.step(in); T += 0.05f; }
   expect(w.top() == A_CLT, "coolant (red) on top of intake (amber)");
@@ -241,7 +243,10 @@ int main() {
     stand(5, 77, 530, 120);
     stand(30, 77, 530, 156); expect(w.top() < 0, "intake 156 F at idle (the hottest logged): nothing");
     stand(12, 77, 530, 182); expect(w.a[A_SOAK].on && w.a[A_SOAK].quiet, "182 F at idle: heat soak, banner only");
-    stand(10, 77, 530, 182, 40); expect(!w.a[A_SOAK].on && w.a[A_IAT].on, "driving off with it still hot: the usual intake warning takes over");
+    stand(60, 77, 530, 175, 40); expect(w.a[A_SOAK].on && !w.a[A_IAT].on && w.top() == A_SOAK && w.a[A_SOAK].quiet, "driving off with it still hot: still only the banner for 90 s");
+    stand(40, 77, 530, 175, 40); expect(!w.a[A_SOAK].on && w.a[A_IAT].on, "not cooled after 90 s of driving: the usual intake warning");
+    w = Watch(); w.begin(nullptr); stand(30, 77, 530, 182); stand(40, 77, 530, 175, 40); stand(60, 77, 530, 140, 40); expect(w.top() < 0, "cooled within that: the banner goes, nothing else");
+    stand(10, 77, 530, 155, 40); expect(w.a[A_IAT].on, "hot on the move without a stop: warns as before");
     w = Watch(); w.begin(nullptr);
     stand(30, 77, 530, 120, 0, 0, 0); expect(!w.a[A_MIL].on, "check engine off: nothing");
     stand(21, 77, 530, 120, 0, 1, 1); expect(w.a[A_MIL].on && !w.a[A_MIL].quiet && w.a[A_MIL].page == -1 && !strcmp(w.a[A_MIL].note, "1 CODE: SWIPE UP"), "comes on: pops up, no page jump");
@@ -250,6 +255,25 @@ int main() {
     stand(30, 77, 530, 120, 0, 0, 0); expect(!w.a[A_MIL].on, "cleared: gone");
     w = Watch(); w.begin(nullptr); stand(10, 77, 530, 120, 0, 1, 1); expect(w.a[A_MIL].on && w.a[A_MIL].quiet, "already on at the start of a drive: a banner");
     w = Watch(); w.begin(nullptr); for (float e = 0; e < 5; e += 0.05f) { In in = base(); in.runSec = 0; in.rpm = 0; in.mil = 1; in.milN = 0; in.milAt = 1; w.step(in); T += 0.05f; } expect(!w.a[A_MIL].on, "ignition on, engine off (lamp test): nothing"); }
+  printf("the ECU asking for less boost\n");
+  { auto feed = [&](float sec, float r0, float r1, float psi, float tgt, float ped, float tgtLag = 0) {
+      const float t0 = T;
+      for (float e = 0; e < sec; e += 0.05f) { In in = base(); in.rpm = r0 + (r1 - r0) * e / sec; in.gear = 2; in.kmh = 60; in.pedal = ped; in.psi = psi;
+        in.tgtPsi = e < tgtLag ? 17.8f : tgt; in.tgtAt = e < tgtLag ? t0 : floorf(T / 0.45f) * 0.45f; w.step(in); T += 0.05f; } };
+    auto off = [&] { feed(12, 2000, 2000, -9, -9, 10); };
+    auto teach = [&] { w = Watch(); w.begin(nullptr); off(); for (int i = 0; i < 4; i++) { feed(4, 2600, 5400, 15, 17.8f, 100); off(); } };
+    auto pullNow = [&](float psi, float tgt) { feed(4, 2600, 5400, psi, tgt, 100); feed(1, 2000, 2000, -9, -9, 10); };
+    teach(); float was = w.curve.psi[2];
+    pullNow(11, 10); expect(!w.a[A_PULL].on && w.last.held && !has(w.last.vsNormal), "asked for 10, made 11 (usual 15): no warning, nothing to compare");
+    expect(w.curve.psi[2] == was && !has(w.last.binPsi[2]), "...and it isn't learned as usual, or kept for the health trend");
+    off(); pullNow(7, 10); expect(w.a[A_PULL].on && fabsf(w.last.vsNormal + 3) < 0.1f, "asked for 10, made 7: 3 psi low");
+    off(); pullNow(12.5f, 17.8f); expect(w.a[A_PULL].on && fabsf(w.last.vsNormal + 2.5f) < 0.3f, "asked for the usual 17.8, made 12.5: 2.5 psi low, as before");
+    teach(); feed(2, 2600, 4000, 15, 17.8f, 100); feed(2, 4000, 5400, 11, 10.5f, 100, 0.4f); feed(1, 2000, 2000, -9, -9, 10);
+    expect(!w.last.slip, "the request cut 17.8 -> 10.5 mid-pull (seen 0.4 s late), boost follows: not belt slip");
+    teach(); feed(2, 2600, 4000, 15, 17.8f, 100); feed(2, 4000, 5400, 11, 13.8f, 100, 0.4f); feed(1, 2000, 2000, -9, -9, 10);
+    expect(!w.last.slip, "cut 17.8 -> 13.8, boost down by the same: not belt slip");
+    teach(); feed(2, 2600, 4000, 15, 17.8f, 100); feed(2, 4000, 5400, 11, 17.8f, 100); feed(1, 2000, 2000, -9, -9, 10);
+    expect(w.last.slip && w.a[A_PULL].sev == 2, "still asking for 17.8 while boost falls: belt slip, red"); }
   printf(fails ? "%d FAILED\n" : "all watcher tests passed\n", fails);
   return fails != 0;
 }

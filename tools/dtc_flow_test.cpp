@@ -3,6 +3,7 @@
 // finder sharing the adapter with the rest; and letting go of the adapter for a phone app.
 // build: g++ -std=c++17 -O1 -Ifirmware/S5GaugePod_Test -Itools/fakes_obd tools/dtc_flow_test.cpp -o dtc_flow_test && ./dtc_flow_test
 #include "NimBLEDevice.h"
+#include <map>
 uint32_t fakeMs = 1000;
 std::function<std::string(const std::string &)> fakeAdapter;
 std::function<void()> fakeTick;
@@ -16,7 +17,7 @@ static void expect(bool ok, const char *what) { printf("  %-78s %s\n", what, ok 
 struct Ecu {
   uint16_t addr; bool present = true, silent = false;          // silent: awake, but answers no trouble-code request
   std::vector<uint16_t> stored, pending, perm, comesBack;
-  int clearMs = 30; bool pendingMsg = false; int nrc = 0; bool silentAfterClear = false; bool lostAnswer = false;
+  int clearMs = 30; bool pendingMsg = false; int nrc = 0; bool silentAfterClear = false; bool lostAnswer = false, noFreeze = false;
 };
 struct Msg { uint32_t t; std::string s; };
 struct Car { Ecu eng{0x7E0}, gbx{0x7E1}; int kmh = 0; bool clearSeen = false; } car;
@@ -39,6 +40,14 @@ static void ecuAnswer(Ecu &e, const std::string &c, std::vector<Msg> &out) {
     if (e.pendingMsg) out.push_back({30, "7F0478"});
     if (!e.lostAnswer) out.push_back({(uint32_t)e.clearMs, "44"});
     e.stored = e.comesBack; e.pending.clear(); if (e.silentAfterClear) e.silent = true;
+  }
+  else if (c.size() == 6 && c.substr(0, 2) == "02" && e.addr == 0x7E0) {          // freeze frame (Mode 02)
+    if (e.noFreeze || e.stored.empty()) return;                 // NO DATA
+    std::string p = c.substr(2, 2), h = "42" + p + "00";
+    static const std::map<std::string, std::string> ff = {{"00", "181B8003"}, {"20", "20020001"}, {"40", "04000000"}, {"04", "2A"}, {"05", "84"}, {"0C", "0BC4"}, {"0D", "00"},
+      {"0F", "7A"}, {"11", "26"}, {"1F", "1518"}, {"23", "0170"}, {"2F", "66"}, {"46", "2D"}};
+    if (p == "02") out.push_back({15, h + h2(e.stored[0] >> 8) + h2(e.stored[0] & 255)});
+    else if (ff.count(p)) out.push_back({15, h + ff.at(p)});
   }
   else if (c == "010D" && e.addr == 0x7E0) out.push_back({15, "410D" + h2(car.kmh)});
   else if (c == "0101" && e.addr == 0x7E0) out.push_back({15, "4101" + h2((e.stored.empty() ? 0 : 0x80) + (int)e.stored.size()) + "07E100"});
@@ -122,6 +131,32 @@ int main() {
   printf("6. the check engine light\n");
   fresh0(); fakeAdapter = adapter; car.eng.present = true; milAt = 0; fakeMs += 10; runMode01("0101"); expect(milAt && !milOn && milN == 0, "0101 with no codes: light off");
   car.eng.stored = {0x310B, 0x0302}; fakeMs += 10; runMode01("0101"); expect(milOn && milN == 2, "two stored codes: light on, 2 codes");
+  printf("7. the check engine history\n");
+  auto reset = [&] { fresh0(); celKey = celTryKey = celTries = 0; celTryAt = 0; celClean = false; celReady = false; milAt = 0; milOn = false; milN = 0; senderPsi = -9; val[F_LPFP] = 48; valAt[F_LPFP] = fakeMs; };
+  auto ffOf = [&](int pid) { for (int i = 0; i < cel::FF_N; i++) if (cel::FF[i].pid == pid) return (celOut.ffHave >> i & 1) ? (int)celOut.ff[i] : -1; return -2; };
+  // the polling loop itself, let go of after a while
+  auto drive = [&](uint32_t ms, std::function<void(uint32_t)> at = nullptr) { uint32_t t0 = fakeMs;
+    fakeAdapter = [=](const std::string &c) { if (at) at(fakeMs - t0); valAt[F_LPFP] = fakeMs; if (fakeMs - t0 > ms) { released = true; return std::string(""); } return adapter(c); };
+    for (Slow &s : slowList) { s.misses = 0; s.last = 0; }
+    pollLoop(); released = false; };
+  auto countFreeze = [&] { int k = 0; for (auto &s : sent) if (s.substr(4, 6) == "020200") k++; return k; };
+  reset(); car.eng.stored = {}; drive(60000, [&](uint32_t t) { if (t > 30000) car.eng.stored = {0x310B}; });
+  expect(celReady && celOut.n == 1 && celOut.code[0] == 0x310B && celOut.ffCode == 0x310B, "a code appears while driving: read with its freeze frame");
+  expect(ffOf(0x0C) == 0x0BC4 && ffOf(0x1F) == 5400 && ffOf(0x0F) == 0x7A && ffOf(0x2F) == 0x66 && ffOf(0x23) == 0x0170, "...rpm, 90 min running, intake, fuel level, rail pressure");
+  expect(ffOf(0x0E) == -1 && ffOf(0x5C) == -1, "...readings the ECU doesn't list aren't asked for");
+  expect(!(celOut.flags & cel::F_FIRST) && (celOut.flags & cel::F_MIL) && celOut.now[cel::N_LPFP] == 48, "...light on, new this drive, with the pod's own low side reading");
+  expect(countFreeze() == 1, "...once, not at every look");
+  { bool onlyReads = true; for (auto &s : sent) { std::string m = s.substr(4, 2); if (m != "01" && m != "02" && m != "03" && m != "07" && m != "0A" && m != "22" && m != "06") { onlyReads = false; printf("     sent %s\n", s.c_str()); } } expect(onlyReads, "...and nothing but read requests was sent"); }
+  expect(elm.adaptive && elm.st == 200 && !curTarget, "...the adapter is back on its polling settings, on the engine");
+  reset(); car.eng.stored = {0x310B}; drive(30000); expect(celReady && (celOut.flags & cel::F_FIRST), "already stored at the first look: says so");
+  reset(); car.eng.stored = {0x310B}; senderPsi = 8; drive(40000); expect(!celReady && countFreeze() == 0, "on boost: waits");
+  senderPsi = -9; drive(25000); expect(celReady, "...and is done after the pull");
+  reset(); car.eng.stored = {0x0302, 0x310B}; car.eng.noFreeze = true; car.gbx.stored = {0x0730}; drive(30000);
+  expect(celReady && celOut.n == 3 && celOut.kind[2] == 16 && !celOut.ffCode && !celOut.ffHave, "no freeze frame: the codes are kept anyway, the gearbox's too");
+  reset(); car.eng.stored = {0x310B}; runMode01("0101"); car.kmh = 0; val[F_KMH] = 0; dtcReq = 2; serviceDtcs();
+  expect(celReady && celOut.ffCode == 0x310B && is(D_CLEARED), "a clear before it got round to it: saved first, then cleared");
+  reset(); car.eng.stored = {0x310B}; car.eng.silent = true; milOn = true; milN = 1; milAt = fakeMs; for (int i = 0; i < 8; i++) { fakeMs += 31000; if (celDue(fakeMs)) captureCel(); }
+  expect(!celReady && celTries == 5, "codes not answered: five tries, then it leaves it");
   printf(fails ? "%d FAILED\n" : "all trouble-code flow tests passed\n", fails);
   return fails != 0;
 }

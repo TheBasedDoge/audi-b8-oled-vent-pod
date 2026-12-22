@@ -31,6 +31,8 @@
 #include "obd_parse.h"
 #include "scan_logic.h"       // the identifier finder
 #include "tp20.h"             // the damper module's protocol (damper test)
+#include "cel.h"              // the check engine history's record
+#include "dtc_names.h"
 #include <esp_heap_caps.h>
 #ifndef OBD_MIN_RSSI
 #define OBD_MIN_RSSI -80
@@ -984,15 +986,12 @@ static void dtcSet(uint8_t st, const char *msg) {
 static void dtcTiming(const char *st) { char r[32], c[8]; request("ATAT0", r, sizeof(r), 1000); snprintf(c, sizeof(c), "ATST%s", st); request(c, r, sizeof(r), 1000); }
 static void pollTiming() { char r[32]; request("ATST32", r, sizeof(r), 1000); request("ATAT2", r, sizeof(r), 1000); }   // 32 = the default, 0.2 s
 
-// check: the read after a clear (the state stays CHECKING; the caller sets the result). Returns the
-// number of codes, or -1 if the engine didn't answer (the last good list is kept then).
-static int readDtcs(bool check = false) {
-  dtcSet(check ? D_CHECKING : D_READING, check ? "checking" : "reading");
+// Ask the engine and the gearbox for their stored, pending and permanent codes. got = which answered.
+static int collectDtcs(Dtc *tmp, bool (&got)[2][3]) {
   static const uint16_t ecus[2] = {0x7E0, 0x7E1};
   static const char *modes[3] = {"03", "07", "0A"};
   static const uint8_t modeNo[3] = {0x03, 0x07, 0x0A};
-  Dtc tmp[DTC_MAX]; int n = 0, dead = 0;
-  bool got[2][3] = {};
+  int n = 0, dead = 0;
   char r[400];
   bool v = verbose; verbose = true;
   dtcTiming("32");
@@ -1020,6 +1019,14 @@ static int readDtcs(bool check = false) {
   restoreTarget();
   pollTiming();
   verbose = v;
+  return n;
+}
+// check: the read after a clear (the state stays CHECKING; the caller sets the result). Returns the
+// number of codes, or -1 if the engine didn't answer (the last good list is kept then).
+static int readDtcs(bool check = false) {
+  dtcSet(check ? D_CHECKING : D_READING, check ? "checking" : "reading");
+  Dtc tmp[DTC_MAX]; bool got[2][3] = {};
+  int n = collectDtcs(tmp, got);
   if (!got[0][0]) {
     logf(true, "trouble codes: the engine didn't answer");
     if (!check) dtcSet(D_FAIL, "no answer");
@@ -1070,9 +1077,79 @@ static void clearDtcs() {
   dtcSet(st, m);
   logf(true, "trouble codes: %s", m);
 }
+
+// ---- the check engine history (cel.h): when the engine stores a code (0101 says how many), read the
+// codes and the ECU's freeze frame once and hand them to the UI loop to keep. Reading only. Never on
+// boost: it takes a few seconds, and the other readings (and their warnings) wait meanwhile.
+static cel::Rec celOut;                               // for the UI loop, under dtcMux
+static volatile bool celReady = false;
+static uint8_t celKey = 0, celTryKey = 0, celTries = 0;   // what's been read already: count of codes, + 0x80 = light on
+static uint32_t celTryAt = 0;
+static bool celClean = false;                         // the engine has said "no codes" since power-on
+static uint8_t celNow() { return (uint8_t)((milOn ? 0x80 : 0) | milN); }
+static bool celPending() {
+  if (!milAt) return false;
+  uint8_t k = celNow();
+  if (!k) { celKey = 0; celClean = true; return false; }
+  if (k == celKey) return false;
+  if (k != celTryKey) { celTryKey = k; celTries = 0; }
+  return celTries < 5;
+}
+static bool celDue(uint32_t now) {
+  return celPending() && !celReady && (!celTries || now - celTryAt > 30000);
+}
+static bool captureCel() {
+  const uint8_t key = celNow();
+  celTries++; celTryAt = millis();
+  static cel::Rec x;                                    // (not on the task's small stack)
+  cel::blank(x);
+  x.ms = millis(); x.milN = milN;
+  x.flags = (milOn ? cel::F_MIL : 0) | (celClean || celKey ? 0 : cel::F_FIRST);
+  // the pod's own readings, as they are now
+  auto i16 = [](float v) { v = v > 32000 ? 32000 : v < -32000 ? -32000 : v; return (int16_t)(v < 0 ? v - 0.5f : v + 0.5f); };
+  auto put = [&](int i, int f, float k) { if (fresh(f, ageFor(f))) x.now[i] = i16(val[f] * k); };
+  put(cel::N_RPM, F_RPM, 1); put(cel::N_KMH, F_KMH, 1); put(cel::N_CLT, F_CLT, 1); put(cel::N_OIL, F_OIL, 1);
+  put(cel::N_IAT, cacFromIat ? F_IAT : F_CAC, 1); put(cel::N_LPFP, F_LPFP, 1); put(cel::N_HPFP, F_HPFP, 1); put(cel::N_HPSET, F_HPFPSET, 1);
+  put(cel::N_BAT100, F_BAT, 100); put(cel::N_AMB, F_AMB, 1);
+  if (senderPsi > -20 && senderPsi < 40) x.now[cel::N_PSI10] = i16(senderPsi * 10);
+  logf(true, "check engine: %d code%s stored%s, reading them and the freeze frame", milN, milN == 1 ? "" : "s", milOn ? ", light on" : "");
+  Dtc tmp[DTC_MAX]; bool got[2][3] = {};
+  int n = collectDtcs(tmp, got);
+  if (!got[0][0] || !n) { logf(true, "check engine: codes not answered (try %d)", celTries); return false; }
+  for (int i = 0; i < n; i++) {
+    if (x.n >= cel::CODES) { x.flags |= cel::F_MORE; break; }
+    x.code[x.n] = tmp[i].raw; x.kind[x.n++] = (uint8_t)(tmp[i].kind | (tmp[i].ecu ? 16 : 0));
+  }
+  // the freeze frame: which code it's for, which readings the ECU has, then those one by one
+  setTarget(0x7E0);
+  dtcTiming("32");
+  char r[80], c[12]; uint32_t v = 0; int dead = 0, have = 0;
+  auto ask = [&](uint8_t pid, int len) {
+    if (dead >= 2 || senderPsi > 1.5f) return false;  // the adapter has gone quiet, or you're on it: keep what there is
+    snprintf(c, sizeof(c), "02%02X00", pid);
+    if (!request(c, r, sizeof(r), 1500)) { dead++; return false; }
+    dead = 0;
+    return obdp::parseFreeze(r, pid, len, v);
+  };
+  if (ask(0x02, 2) && v) {
+    x.ffCode = (uint16_t)v;
+    uint32_t mask[4] = {0, 0, 0, 0};
+    for (int g = 0; g < 4; g++) { if (!ask((uint8_t)(g * 32), 4)) break; mask[g] = v; if (!(v & 1)) break; }
+    for (int i = 0; i < cel::FF_N; i++)
+      if (obdp::supported(mask, cel::FF[i].pid) && ask(cel::FF[i].pid, cel::FF[i].len)) { x.ff[i] = (uint16_t)v; x.ffHave |= 1u << i; have++; }
+  }
+  restoreTarget();
+  pollTiming();
+  char t[8] = "none"; if (x.ffCode) dtcn::text(x.ffCode, t);
+  logf(true, "check engine: %d code%s, freeze frame %s, %d readings", n, n == 1 ? "" : "s", t, have);
+  portENTER_CRITICAL(&dtcMux); celOut = x; celReady = true; portEXIT_CRITICAL(&dtcMux);
+  celKey = key; celTries = 0;
+  return true;
+}
 static void serviceDtcs() {
   uint8_t q = dtcReq; if (!q) return;
   dtcReq = 0;
+  if (q == 2 && celPending() && !celReady) captureCel();   // about to be wiped: keep them first
   if (q == 1) readDtcs(); else if (q == 2) clearDtcs();
 }
 
@@ -1539,6 +1616,7 @@ static void pollLoop() {
                     (fresh(F_MAP, 1000) && val[F_MAP] > (fresh(F_BARO, ageFor(F_BARO)) ? val[F_BARO] : 100.0f) + 7.0f) ||
                     (fresh(F_PEDAL, ageFor(F_PEDAL)) && val[F_PEDAL] > 60);
     if (ok) gotEma(fastOkAt, fastGotMs, boosting, now);
+    if (ok && !boosting && celDue(now)) { captureCel(); continue; }   // the engine stored a code: keep the evidence
     for (Slow &s : slowList) {
       if (s.kind == 0 && !obdp::supported(supportedMask, s.pid)) continue;
       if (s.pid == 0x0F && !cacFromIat) continue;

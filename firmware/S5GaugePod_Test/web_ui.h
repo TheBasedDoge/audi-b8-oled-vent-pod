@@ -467,7 +467,7 @@ static void hPulls() {
     s += ",\"hpfpDef\":" + n(p.hpfpDef, 0) + ",\"hpfpMin\":" + n(p.hpfpMin, 0) + ",\"lpfpMin\":" + n(p.lpfpMin, 0);
     s += ",\"afrMax\":" + n(p.afrMax, 1) + ",\"afrOver\":" + n(p.afrOver, 1) + ",\"idcMax\":" + n(p.idcMax, 0) + ",\"catMax\":" + n(p.catMax, 0);
     s += ",\"bypassMin\":" + n(p.bypassMin, 1) + ",\"lonMax\":" + n(p.lonMax, 2);
-    s += ",\"vsUsual\":" + n(p.vsNormal, 1) + ",\"slip\":" + String(p.slip ? "true" : "false") + "}";
+    s += ",\"vsUsual\":" + n(p.vsNormal, 1) + ",\"held\":" + String(p.held ? "true" : "false") + ",\"slip\":" + String(p.slip ? "true" : "false") + "}";
   }
   s += "]}";
   sendJson(s);
@@ -624,6 +624,42 @@ static void hDtcGet() {
   }
   s += "]}";
   sendJson(s);
+}
+// The check engine history: GET = every entry (raw values: the page turns them into units), POST do=clear
+static void hCelGet() {
+  static cel::Book *b = (cel::Book *)ps_malloc(sizeof(cel::Book));
+  if (!b || !gCel) { sendJson("{\"list\":[]}"); return; }
+  portENTER_CRITICAL(&celMux); memcpy(b, gCel, sizeof(*b)); portEXIT_CRITICAL(&celMux);
+  String s; s.reserve(6000);                     // over 4 KB = in PSRAM
+  s = "{\"list\":[";
+  for (int i = 0; i < b->n && i < cel::KEEP; i++) {
+    const cel::Rec &r = b->r[i];
+    if (i) s += ",";
+    s += "{\"when\":"; s += r.when; s += ",\"gone\":"; s += (r.flags & cel::F_GONE) ? "true" : "false"; s += ",\"goneWhen\":"; s += r.goneWhen;
+    s += ",\"ago\":"; if ((r.flags & cel::F_UNDATED) && r.boot == bootNo) s += (millis() - r.ms) / 1000; else s += "null";
+    s += ",\"km\":"; s += r.odoKm; s += ",\"log\":"; s += r.logNo;
+    s += ",\"first\":"; s += (r.flags & cel::F_FIRST) ? "true" : "false"; s += ",\"mil\":"; s += (r.flags & cel::F_MIL) ? "true" : "false";
+    s += ",\"more\":"; s += (r.flags & cel::F_MORE) ? "true" : "false";
+    s += ",\"codes\":[";
+    for (int k = 0; k < r.n && k < cel::CODES; k++) {
+      char c[8]; dtcn::text(r.code[k], c); const char *nm = dtcn::name(r.code[k]);
+      if (k) s += ",";
+      s += "{\"code\":\""; s += c; s += "\",\"kind\":"; s += r.kind[k] & 15; s += ",\"ecu\":"; s += r.kind[k] >> 4;
+      s += ",\"name\":"; if (nm) { s += "\""; s += nm; s += "\""; } else s += "null"; s += "}";
+    }
+    s += "],\"ffCode\":"; if (r.ffCode) { char c[8]; dtcn::text(r.ffCode, c); s += "\""; s += c; s += "\""; } else s += "null";
+    s += ",\"ff\":{"; bool any = false;
+    for (int k = 0; k < cel::FF_N; k++) if (r.ffHave & (1u << k)) { if (any) s += ","; any = true; s += "\""; s += (int)cel::FF[k].pid; s += "\":"; s += r.ff[k]; }
+    s += "},\"now\":[";
+    for (int k = 0; k < cel::N_N; k++) { if (k) s += ","; if (r.now[k] == cel::NONE) s += "null"; else s += (int)r.now[k]; }
+    s += "]}";
+  }
+  s += "]}";
+  sendJson(s);
+}
+static void hCelPost() {
+  if (server.arg("do") != "clear") { server.send(400, "application/json", "{\"ok\":false}"); return; }
+  celClearReq = true; sendJson("{\"ok\":true}");
 }
 static void hDtcPost() {
   String d = server.arg("do");
@@ -889,6 +925,8 @@ static void begin() {
   server.on("/api/dtc", HTTP_GET, hDtcGet);
   server.on("/api/dtc", HTTP_POST, hDtcPost);
   server.on("/api/svc", HTTP_POST, hSvcPost);
+  server.on("/api/cel", HTTP_GET, hCelGet);
+  server.on("/api/cel", HTTP_POST, hCelPost);
   server.on("/api/damper", HTTP_GET, hDampGet);
   server.on("/api/damper", HTTP_POST, hDampPost);
   server.on("/damper.csv", HTTP_GET, hDampCsv);

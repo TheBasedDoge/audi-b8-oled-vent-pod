@@ -30,6 +30,7 @@ struct PullSum {
   float    lonMax = NOV;                               // g
   float    vsNormal = NOV;                             // psi against this car's usual boost at the same RPM (NOV = still learning)
   int      normalPulls = 0;                            // pulls the usual-boost curve has learned from
+  bool     held = false;                               // the ECU asked for less boost than usual and got it: nothing to compare
   bool     slip = false;                               // boost fell while RPM kept rising (belt slip?)
   // highest boost in each 500 rpm band, 2500-7500, full pedal in 2nd and up (NOV = not reached):
   // the health trends compare these against a fixed baseline, so a slow drift still shows

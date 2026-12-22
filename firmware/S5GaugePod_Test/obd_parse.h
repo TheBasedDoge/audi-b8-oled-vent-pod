@@ -179,6 +179,22 @@ static int parseMode22(const char *reply, uint16_t did, uint8_t *out, int maxOut
   return 0;
 }
 
+// A freeze frame reading (Mode 02): "42", the PID, the frame number, then the data as in Mode 01.
+// Up to 4 data bytes, high byte first. False if the reply isn't that.
+static bool parseFreeze(const char *reply, uint8_t pid, int len, uint32_t &out) {
+  const char *p = reply;
+  while (*p) {
+    char line[40]; int L = 0;
+    while (*p && *p != '\r' && *p != '\n') { if (hexv(*p) >= 0 && L < (int)sizeof(line) - 1) line[L++] = *p; p++; }
+    while (*p == '\r' || *p == '\n') p++;
+    if (L < 6 + len * 2 || line[0] != '4' || line[1] != '2' || hexv(line[2]) * 16 + hexv(line[3]) != pid) continue;
+    out = 0;
+    for (int b = 0; b < len; b++) out = out << 8 | (uint32_t)(hexv(line[6 + b * 2]) * 16 + hexv(line[7 + b * 2]));
+    return true;
+  }
+  return false;
+}
+
 // Several identifiers in one Mode 22 request ("2213F213F313F4": as many as fit in one CAN frame,
 // three). The reply is "62" then each identifier followed by its data, in the order asked:
 // "6213F2008013F3007E13F40080" (2 data bytes each here). The reply is longer than one frame,

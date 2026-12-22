@@ -195,6 +195,11 @@ volatile uint32_t healthVer = 0;                 // bumped when the file changes
 static const char *CATS_PATH = "/ffat/cats.bin";
 health::CatRec    catSaved; bool catSavedOk = false, catPend = false;
 health::CatRec    catNew;
+// check engine history (cel.h): the codes and freeze frame the OBD task read when the engine stored one
+static const char *CEL_PATH = "/ffat/cel.bin", *CEL_TMP = "/ffat/cel.tmp";
+cel::Book        *gCel = nullptr;                // PSRAM; the web task copies it under celMux
+portMUX_TYPE      celMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool     celClearReq = false;           // from the web page
 uint16_t          bootNo = 0;                    // power-on count (records from before the clock are matched by it)
 
 // Shared between sensor task (core 0) and UI loop (core 1).
@@ -1000,6 +1005,44 @@ static void healthUi(uint32_t now) {
     }
   }
 }
+// The check engine history: take over what the OBD task read, note when the codes are gone, date, save.
+static void celUi(uint32_t now) {
+  if (!gCel) return;
+  static bool dirty = false; static uint32_t tryAt = 0, zeroAt = 0; static int zeros = 0;
+  if (obd::celReady) {
+    static cel::Rec r;
+    portENTER_CRITICAL(&obd::dtcMux); r = obd::celOut; obd::celReady = false; portEXIT_CRITICAL(&obd::dtcMux);
+    r.boot = bootNo;
+    r.odoKm = (obd::odoAt && now - obd::odoAt < 600000) ? obd::odoKm : gOdoMiSaved ? (uint32_t)(gOdoMiSaved * 1.609344f) : 0;
+    const char *ln = strstr(logx::curName, "log_");
+    r.logNo = (logx::open && ln) ? (uint16_t)atoi(ln + 4) : 0;
+    if (engineSince && (int32_t)(r.ms - engineSince) >= 0) r.now[cel::N_RUNMIN] = (int16_t)min((uint32_t)32000, (r.ms - engineSince) / 60000);
+    if (clockOk) r.when = (uint32_t)time(nullptr) - (millis() - r.ms) / 1000; else r.flags |= cel::F_UNDATED;
+    portENTER_CRITICAL(&celMux); int a = cel::add(*gCel, r); portEXIT_CRITICAL(&celMux);
+    if (a) { dirty = true; tryAt = 0; }
+    Serial.printf("[cel] %s\n", a == 1 ? "saved to the check engine history" : a == 2 ? "freeze frame added to the last entry" : "the same codes as the last entry: nothing new");
+  }
+  // no codes stored, twice in a row (20 s apart): cleared, or gone by themselves
+  if (obd::milAt && obd::milAt != zeroAt) {
+    zeroAt = obd::milAt;
+    if (obd::milOn || obd::milN) zeros = 0;
+    else if (++zeros == 2) {
+      portENTER_CRITICAL(&celMux); bool any = cel::gone(*gCel, clockOk ? (uint32_t)time(nullptr) : 0); portEXIT_CRITICAL(&celMux);
+      if (any) { dirty = true; tryAt = 0; Serial.println(F("[cel] no codes stored any more: noted in the history")); }
+    }
+  }
+  { static bool dated = false;                      // once the clock is right, this power-on's entries get their date
+    if (clockOk && !dated) {
+      dated = true;
+      portENTER_CRITICAL(&celMux); int k = cel::date(*gCel, bootNo, (uint32_t)time(nullptr), millis()); portEXIT_CRITICAL(&celMux);
+      if (k) dirty = true;
+    } }
+  if (celClearReq) { celClearReq = false; portENTER_CRITICAL(&celMux); cel::begin(*gCel); portEXIT_CRITICAL(&celMux); dirty = true; tryAt = 0; }
+  if (dirty && flashCalm() && logx::flash.ok && (!tryAt || now - tryAt > 60000)) {   // only the loop changes it, so no lock to write it out
+    tryAt = now;
+    if (cel::save(CEL_PATH, CEL_TMP, *gCel)) dirty = false; else Serial.println(F("[cel] couldn't write the check engine history (storage full?)"));
+  }
+}
 // called when the OBD task has a new catalyst reading: saved if the result changed
 static void catCheck(uint32_t now) {
   static uint16_t seen = 0;
@@ -1066,6 +1109,7 @@ static void watchStep(uint32_t now) {
   float baro = fresh(F_BARO, ageFor(F_BARO)) ? val[F_BARO] : 101.3f;
   in.obdPsi = fresh(F_MAP, ageFor(F_MAP)) ? (val[F_MAP] - baro) * 0.145038f : gr::NOV;
   in.tgtPsi = fresh(F_MAPCMD, ageFor(F_MAPCMD)) ? (val[F_MAPCMD] - baro) * 0.145038f : gr::NOV;
+  in.tgtAt = valAt[F_MAPCMD] ? valAt[F_MAPCMD] / 1000.0f : gr::NOV;
   in.redPsi = S.redPsi;
   if (obd::milAt) { in.milAt = obd::milAt / 1000.0f; in.mil = obd::milOn; in.milN = obd::milN; }
   bool running = fresh(F_RPM, 1500) && val[F_RPM] > 400;
@@ -1108,7 +1152,7 @@ static void watchStep(uint32_t now) {
   if (gWatch.pullsDone != pullsBefore) {
     const gr::PullSum &p = gWatch.last;
     Serial.printf("[pull] %.1f s, gears %s, peak %.1f psi at %.0f rpm, vs usual %s%.1f, knock %.1f, leanest AFR %.1f, hottest cat %.0f F%s\n",
-                  p.durS, p.gears, p.peakPsi, p.peakRpm, gr::has(p.vsNormal) ? "" : "(learning) ", gr::has(p.vsNormal) ? p.vsNormal : 0.0f,
+                  p.durS, p.gears, p.peakPsi, p.peakRpm, gr::has(p.vsNormal) ? "" : p.held ? "(the ECU asked for less) " : "(learning) ", gr::has(p.vsNormal) ? p.vsNormal : 0.0f,
                   gr::has(p.knock) ? p.knock : 0.0f, gr::has(p.afrMax) ? p.afrMax : 0.0f, gr::has(p.catMax) ? p.catMax : 0.0f, p.slip ? ", BOOST FELL (belt slip?)" : "");
     pullHist[pullHistN % 10] = p; pullHistN++;
     if (healthPendN < 8) {                         // for the health trends (written once it's calm)
@@ -1882,6 +1926,8 @@ void setup() {
     bool everOk = prefs.getBool("ffatok", false);
     if (!logx::begin(!everOk)) Serial.println(F("[log] no SD card and no usable internal storage: logging off (check Partition Scheme)"));
     if (logx::flash.ok && !everOk) prefs.putBool("ffatok", true);
+    gCel = (cel::Book *)ps_calloc(1, sizeof(cel::Book));
+    if (gCel) { if (logx::flash.ok) cel::load(CEL_PATH, CEL_TMP, *gCel); else cel::begin(*gCel); }
     catSavedOk = logx::flash.ok && health::catLast(CATS_PATH, catSaved);   // the last catalyst result, to spot a new one
     web::begin();
     vTaskDelete(nullptr);
@@ -2005,6 +2051,12 @@ void loop() {
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
     // (a big warning pop-up covers Settings too: then a tap is for the warning, not for a button under it)
     bool popUp = alertOn >= 0 && (int32_t)(millis() - alertPopAt) < ALERT_POP_MS && (ev.type == 1 || ev.type == 5);
+    if (page == gr::P_SETTINGS && ev.type == 6 && alertOn == watch::A_MIL) {   // the check engine message over Settings: to the codes from here too
+      alertAck[alertOn] = true; alertAckSev[alertOn] = gWatch.a[alertOn].sev; alertOn = -1;
+      setTouchAt = millis();
+      if (setView < 2 && !obd::dtcBusy(obd::dtcState)) { setView = 1; dtcRead(); }   // (not out of a clear in progress)
+      continue;
+    }
     if (page == gr::P_SETTINGS && !popUp) { settingsTouch(ev.type, ev.x, ev.y); continue; }   // (no re-zero or peak reset from there)
     if (ev.type == 6) {                              // swipe up: Settings (from the check engine message: straight to the codes, read now)
       bool mil = alertOn == watch::A_MIL;
@@ -2246,7 +2298,7 @@ void loop() {
     }
   }
 
-  { static uint32_t lastWatch = 0; if (now - lastWatch >= 50) { lastWatch = now; watchStep(now); perfUi(now); catCheck(now); healthUi(now); } }
+  { static uint32_t lastWatch = 0; if (now - lastWatch >= 50) { lastWatch = now; watchStep(now); perfUi(now); catCheck(now); healthUi(now); celUi(now); } }
   STAGE(4);
   // ---- logging at S.logHz
   static uint32_t lastLogSample = 0;

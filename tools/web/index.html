@@ -137,6 +137,8 @@ section[hidden] { display: none; }
 .finder input.hexin { text-transform: uppercase; font-variant-numeric: tabular-nums; }
 .steps { margin: 4px 0 12px 1.2em; padding: 0; color: var(--muted); font-size: .9rem; line-height: 1.5; }
 .cwrap { overflow-x: auto; margin-top: 10px; }
+.cel { border-bottom: 1px solid var(--line); padding: 4px 0; } .cel summary { cursor: pointer; padding: 8px 0; } .cel summary span { color: var(--muted); font-size: .85rem; margin-left: 6px; }
+.cel h3 { font-size: .9rem; font-weight: 600; margin: 14px 0 4px; }
 .cands { width: 100%; border-collapse: collapse; font-size: .8rem; font-variant-numeric: tabular-nums; }
 .cands th, .cands td { white-space: nowrap; }
 .cands th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 4px; border-bottom: 1px solid var(--line); }
@@ -376,6 +378,10 @@ section[hidden] { display: none; }
     <div class="row"><button id="b-dtc">Read codes</button><button id="b-dtcclr">Clear codes</button></div>
     <p class="note" id="dtc-status"></p>
     <div id="dtc-list"></div>
+    <h2>Check engine history</h2>
+    <p class="note">When the engine stores a code, the pod reads it with the ECU's freeze frame (what the ECU saw when the fault set) and its own readings, and keeps them here. They stay after the codes are cleared. The last 20 are kept.</p>
+    <div id="cel-list"></div>
+    <div class="row"><button id="b-celclr" style="display:none">Delete this history</button></div>
     <h2>Damper test</h2>
     <p class="note">Checks whether this adapter can read the adaptive dampers (valve currents, ride heights, mode), which use an older Audi protocol. It only reads. It runs for 4 minutes: two on the dampers alone, then two with the engine's RPM, speed, coolant and oil asked in between. Start it parked; you can drive once it's running, and the valve currents only show then.</p>
     <p class="note"><b>Most of the pod's warnings are off while it runs</b> (knock, lean, fuel, temperatures); the boost warning stays. Going over 5 psi ends the test, so they're back for a pull.</p>
@@ -449,7 +455,7 @@ section[hidden] { display: none; }
     for (const t of ["live", "runs", "health", "svc", "logs", "set", "obd"]) $("tab-" + t).hidden = t !== tab;
     if (tab === "svc") loadSvc();
     if (tab === "health") loadHealth();
-    if (tab === "obd") { loadSelf(); loadDtc(); loadDamp(); }
+    if (tab === "obd") { loadSelf(); loadDtc(); loadCel(); loadDamp(); }
     if (tab === "logs") loadLogs();
     if (tab === "runs") loadRuns();
     if (tab === "set") loadSettings();
@@ -502,7 +508,9 @@ section[hidden] { display: none; }
         if (v.afrc != null) sub = `target ${v.afrc.toFixed(1)}`;
       }
       if (k === "hpfp" && v.hpfps != null) { sub = `target ${v.hpfps.toFixed(0)}`; if (d.psi > 3 && v.hpfps >= 1200 && x < 0.85 * v.hpfps) cls = "amber"; }
-      if (k === "lpfp" && d.psi > 3 && x < 40) cls = "amber";
+      const still = v.kmh != null && v.kmh < 2 && v.rpm > 400;     // standing with the engine running: the pod's idle limits
+      if (k === "hpfp" && still && v.hpfps > 400 && x < 0.85 * v.hpfps) cls = "amber";
+      if (k === "lpfp" && ((d.psi > 3 && x < 40) || (still && x < 55))) cls = "amber";
       if (k === "pre" && v.amb != null) sub = `outside ${v.amb.toFixed(0)}°F`;
       e.className = "v " + cls;
       e.innerHTML = x.toFixed(dec) + (u ? `<small>${u}</small>` : "") + (sub ? `<span class="sub">${sub}</span>` : "");
@@ -553,6 +561,7 @@ section[hidden] { display: none; }
   const ago = (s) => s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago`;
   function verdictOf(p, learned) {
     if (p.slip) return ["red", "Boost fell while the revs kept rising. Check the belt for slip."];
+    if (p.held) return ["dim", "The ECU asked for less boost than usual, and got it: nothing to compare"];
     if (p.vsUsual == null) return ["dim", `Still learning this car's usual boost (${learned} full-pedal pull${learned === 1 ? "" : "s"} so far)`];
     if (p.vsUsual <= -1.5) return ["amber", `${(-p.vsUsual).toFixed(1)} psi below the usual boost for these revs`];
     return ["ok", `Boost as usual for the revs (${p.vsUsual >= 0 ? "+" : ""}${p.vsUsual.toFixed(1)} psi)`];
@@ -1019,7 +1028,7 @@ section[hidden] { display: none; }
 
   // ---------------------------------------------------------- trouble codes
   const DTC_KIND = ["Stored", "Pending", "Permanent"], DTC_ECU = ["Engine", "Gearbox"];
-  let dtcClearing = false;
+  let dtcClearing = false, dtcWas = false;
   async function loadDtc() {
     let d; try { d = await get("/api/dtc"); } catch (e) { return; }
     const busy = d.state === "reading" || d.state === "clearing" || d.state === "checking";
@@ -1046,15 +1055,52 @@ section[hidden] { display: none; }
       else if (d.state === "unsure") toast("No answer: read the codes again");
     }
     $("dtc-list").innerHTML = !busy && d.codes.length ? `<div class="cwrap"><table class="cands"><thead><tr><th>Code</th><th>What it is</th><th>Kind</th><th>Module</th></tr></thead><tbody>` +
-      d.codes.map(c => `<tr><td><b>${esc(c.code)}</b></td><td>${c.name ? esc(c.name.charAt(0) + c.name.slice(1).toLowerCase()) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi"}</td><td>${DTC_KIND[c.kind] || ""}</td><td>${DTC_ECU[c.ecu] || ""}</td></tr>`).join("") +
+      d.codes.map(c => `<tr><td><b>${esc(c.code)}</b></td><td>${c.name ? esc(cap(c.name)) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi"}</td><td>${DTC_KIND[c.kind] || ""}</td><td>${DTC_ECU[c.ecu] || ""}</td></tr>`).join("") +
       "</tbody></table></div>" : "";
-    if (busy) setTimeout(loadDtc, 800);
+    if (busy) setTimeout(loadDtc, 800); else if (dtcWas) loadCel();     // a read or a clear can add to the history
+    dtcWas = busy;
   }
   $("b-dtc").onclick = async () => { const r = await post("/api/dtc", { do: "read" }); if (!r.ok) { toast(r.error || "Not started"); return; } setTimeout(loadDtc, 300); };
   $("b-dtcclr").onclick = async () => {
     if (!confirm("Clear the trouble codes in the engine and gearbox? This also resets the readiness monitors. (The car must be stopped; the engine can be running.)")) return;
     const r = await post("/api/dtc", { do: "clear" }); if (!r.ok) { toast(r.error || "Not cleared"); return; } dtcClearing = true; setTimeout(loadDtc, 300);
   };
+
+  // ---------------------------------------------------------- check engine history
+  const cF = (a) => (a * 9 / 5 + 32).toFixed(0) + "°F", cap = (t) => t.charAt(0) + t.slice(1).toLowerCase().replace(/\bb([12])\b/g, "bank $1");
+  const trim2 = (a) => { const x = a / 1.28 - 100; return (x > 0 ? "+" : "") + x.toFixed(1) + "%"; };
+  const kpa = (k) => (k * 0.145038).toFixed(0) + " psi";
+  // Mode 02 readings by number: label, raw value to text (standard OBD scaling)
+  const FF = { 12: ["Engine speed", a => (a / 4).toFixed(0) + " rpm"], 13: ["Road speed", a => (a * 0.621371).toFixed(0) + " mph"], 4: ["Engine load", a => (a / 2.55).toFixed(0) + "%"],
+    31: ["Engine running for", a => a < 120 ? a + " s" : (a / 60).toFixed(0) + " min"], 5: ["Coolant", a => cF(a - 40)], 15: ["Intake air", a => cF(a - 40)], 92: ["Oil", a => cF(a - 40)], 70: ["Outside air", a => cF(a - 40)],
+    10: ["Fuel pressure", a => kpa(a * 3)], 35: ["Fuel rail pressure", a => kpa(a * 10)], 89: ["Fuel rail pressure (absolute)", a => kpa(a * 10)], 47: ["Fuel level", a => (a / 2.55).toFixed(0) + "%"],
+    11: ["Manifold pressure", a => a + " kPa"], 51: ["Barometer", a => a + " kPa"], 14: ["Ignition timing", a => (a / 2 - 64).toFixed(1) + "°"], 17: ["Throttle", a => (a / 2.55).toFixed(0) + "%"],
+    6: ["Fuel trim bank 1, short", trim2], 7: ["Fuel trim bank 1, long", trim2], 8: ["Fuel trim bank 2, short", trim2], 9: ["Fuel trim bank 2, long", trim2], 66: ["ECU voltage", a => (a / 1000).toFixed(1) + " V"] };
+  const FF_ORDER = [12, 13, 4, 31, 5, 15, 92, 70, 10, 35, 89, 47, 11, 51, 14, 17, 6, 7, 8, 9, 66];
+  const celWhen = (t) => new Date(t * 1000).toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  async function loadCel() {
+    let d; try { d = await get("/api/cel"); } catch (e) { return; }
+    $("b-celclr").style.display = d.list.length ? "" : "none";
+    const facts = (l) => `<dl class="facts">${l.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+    $("cel-list").innerHTML = d.list.length ? d.list.map((r, i) => {
+      const log = r.log ? `log_${String(r.log).padStart(4, "0")}` : "", mi = r.km ? Math.round(r.km * 0.621371).toLocaleString() + " mi" : "";
+      const when = r.when ? celWhen(r.when) : r.ago != null ? ago(r.ago) : "Date unknown";
+      const [rpm, kmh, clt, oil, iat, lp, hp, hps, bat, amb, psi, run] = r.now, own = [];
+      const f = (n, x, u) => { if (x != null) own.push([n, x + u]); };
+      f("Engine speed", rpm, " rpm"); f("Road speed", kmh == null ? null : Math.round(kmh * 0.621371), " mph"); f("Engine running for", run, " min");
+      f("Intake after the intercooler", iat, "°F"); f("Coolant", clt, "°F"); f("Oil", oil, "°F"); f("Outside air", amb, "°F");
+      f("Low side fuel", lp, " psi"); f("High side fuel", hp == null ? null : hp + (hps == null ? "" : ` of ${hps}`), " psi");
+      f("Boost", psi == null ? null : (psi / 10).toFixed(1), " psi"); f("Battery", bat == null ? null : (bat / 100).toFixed(1), " V");
+      const ff = FF_ORDER.filter(p => r.ff[p] != null).map(p => [FF[p][0], FF[p][1](r.ff[p])]);
+      return `<details class="cel"${i ? "" : " open"}><summary><b>${r.codes.map(c => esc(c.code)).join(", ")}</b> <span>${when}</span></summary>
+        <p class="note">${[log, mi, r.mil ? "light on" : "light off", r.gone ? "codes gone since" + (r.goneWhen ? " " + celWhen(r.goneWhen) : "") : "still stored at the last look"].filter(Boolean).join(", ")}.</p>
+        ${facts(r.codes.map(c => [esc(c.code), (c.name ? esc(cap(c.name)) : c.code[1] === "0" ? "Generic code, not in the pod's list" : "Maker's own code: look it up for Audi") + (c.ecu ? ", gearbox" : "") + (c.kind ? ", " + DTC_KIND[c.kind].toLowerCase() : "")]))}
+        ${r.more ? `<p class="note">There were more codes than the pod keeps.</p>` : ""}
+        ${r.ffCode ? `<h3>When it set: the ECU's freeze frame for ${esc(r.ffCode)}</h3>` + (ff.length ? facts(ff) : `<p class="note">The ECU gave no readings with it.</p>`) : `<p class="note">The ECU gave no freeze frame.</p>`}
+        ${own.length ? `<h3>${r.first ? "The pod's readings when it first looked (the code was already stored)" : "The pod's readings when the code appeared"}</h3>` + facts(own) : ""}</details>`;
+    }).join("") : `<p class="note">Nothing yet.</p>`;
+  }
+  $("b-celclr").onclick = () => { if (confirm("Delete the saved check engine history? (The codes in the car aren't touched.)")) post("/api/cel", { do: "clear" }).then(() => { toast("History deleted"); setTimeout(loadCel, 500); }); };
 
   // ---------------------------------------------------------- damper test
   let dampTimer = 0, dampRan = false;

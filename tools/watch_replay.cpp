@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
       static float lastAfr = -1e9f, afrAt = NOV, lastLp = -1e9f, lpAt = NOV;
       if (has(in.afr1) && in.afr1 != lastAfr) { lastAfr = in.afr1; afrAt = in.t; }
       if (has(in.lpfp) && in.lpfp != lastLp) { lastLp = in.lpfp; lpAt = in.t; }
-      in.afrAt = afrAt; in.lpfpAt = lpAt;
+      in.afrAt = afrAt; in.lpfpAt = lpAt; in.tgtAt = in.t;
     }
     in.cat1 = g("cat1_F"); in.cat2 = g("cat2_F"); in.clt = g("coolant_F"); in.oil = g("oil_F"); in.bat = g("battery_V"); in.bypass = g("bypass_deg");
     float map = g("map_kPa"), baro = g("baro_kPa"), tgt = g("map_target_kPa"); if (!has(baro)) baro = 101.3f;

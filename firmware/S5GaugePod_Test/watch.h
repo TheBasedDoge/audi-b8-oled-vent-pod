@@ -35,6 +35,7 @@ struct In {
   float obdPsi = NOV, tgtPsi = NOV;
   float afrAt = NOV, lpfpAt = NOV;                   // when the AFR / low-side reading was taken (s, same clock as t)
   float redPsi = 20;
+  float tgtAt = NOV;                                 // when the boost target was read (NOV = not known)
   float runSec = 0;                                  // engine running this long (s)
   int   mil = -1, milN = 0; float milAt = NOV;       // check engine light: -1 not known, 0 off, 1 on; stored codes; when it was read
 };
@@ -61,6 +62,7 @@ static const float LPFP_STOP_LO = 55, HP_STOP_FRAC = 0.85f, FUEL_STOP_S = 10;
 // Heat soak: intake air this hot with the car standing (the usual intake warning only counts moving; the
 // longest logged idle, 37 minutes, reached 156). 180 F after 90 minutes came with a fuel pressure code.
 static const float SOAK_AMBER = 170;
+static const float SOAK_COOL_S = 90;                 // moving off after a hot stop: this long to cool before the intake warning counts
 static const float MIL_SHOW_S = 20;                  // how long the check engine message stays up
 static const float HPFP_MIN_SET = 1200;              // fuel pump check only under load (at idle it lags its target and it doesn't matter)
 
@@ -75,6 +77,9 @@ struct Alarm {
   char  title[20] = "", value[12] = "", unit[8] = "", note[24] = "";
   bool  quiet = false;                               // banner only: no pop-up, no jump to its page
 };
+// The ECU sometimes asks for less than usual (a cold engine, a torque limit) and holds boost back with the
+// bypass: that isn't a leak or a slipping belt. Within this of what it asked for = it got it.
+static const float TGT_MET = 1.0f;
 static const float UNDERBOOST = -1.5f;               // psi against the usual boost: flagged
 
 static const int NB = 10;                           // usual-boost bins: 2500-7500 rpm, 500 each
@@ -96,9 +101,10 @@ struct Watch {
   float boostSince = -1;                            // psi > 3 since
   float pullT0 = 0, liftSince = -1;
   gr::PullSum cur;
-  float binMax[NB];
+  float binMax[NB], binTgt[NB];                     // highest boost per band, and what the ECU asked for then
+  float hotStopT = -1e6f;                           // last time it stood (or crawled) with a hot intake
   int   lastGear = 0;
-  float gearMaxPsi = -99, gearMaxRpm = 0, slipSince = -1;
+  float gearMaxPsi = -99, gearMaxRpm = 0, gearMaxTgt = gr::NOV, slipSince = -1;
   // knock: the ECU's retard per cylinder is held and eases off slowly, so a value from a
   // light-load tip-in is still there when boost comes in (seen on the S5: -5.6 deg on cylinder 6
   // at 3000 rpm part throttle, then carried into the pull). Only knock that gets worse under
@@ -255,7 +261,8 @@ struct Watch {
       pop("OIL", has(in.oil) ? in.oil : 0.0f, 0, "\xc2\xb0" "F");
       judge(A_OIL, t, bad, has(in.oil) && in.oil >= OIL_AMBER - 5, has(in.oil) && in.oil >= OIL_RED ? 2 : 1, 3, 5, pOverview, b); }
     { bool moving = has(in.kmh) && in.kmh > 15;
-      bool bad = running && in.runSec > 60 && moving && has(in.iat) && in.iat >= IAT_AMBER;
+      if (running && has(in.kmh) && !moving && has(in.iat) && in.iat >= IAT_AMBER - 5) hotStopT = t;
+      bool bad = running && in.runSec > 60 && moving && has(in.iat) && in.iat >= IAT_AMBER && t - hotStopT >= SOAK_COOL_S;
       snprintf(b, sizeof(b), "INTAKE %.0f\xc2\xb0" "F", has(in.iat) ? in.iat : 0.0f);
       pop("INTAKE", has(in.iat) ? in.iat : 0.0f, 0, "\xc2\xb0" "F");
       judge(A_IAT, t, bad, has(in.iat) && in.iat >= IAT_AMBER - 5, 1, 3, 5, pTemps, b); }
@@ -331,7 +338,8 @@ struct Watch {
     { bool slow = running && in.runSec > 60 && has(in.kmh) && in.kmh <= 15;
       snprintf(b, sizeof(b), "HEAT SOAK %.0f\xc2\xb0" "F", has(in.iat) ? in.iat : 0.0f);
       pop("HEAT SOAK", has(in.iat) ? in.iat : 0.0f, 0, "\xc2\xb0" "F", "INTAKE");
-      judge(A_SOAK, t, slow && has(in.iat) && in.iat >= SOAK_AMBER, slow && has(in.iat) && in.iat >= SOAK_AMBER - 10, 1, 10, 5, pTemps, b);
+      judge(A_SOAK, t, slow && has(in.iat) && in.iat >= SOAK_AMBER,
+            running && (slow || t - hotStopT < SOAK_COOL_S) && has(in.iat) && in.iat >= SOAK_AMBER - 10, 1, 10, 5, pTemps, b);
       a[A_SOAK].quiet = a[A_SOAK].on; }                // a banner, never the big pop-up
     // ---- the check engine light, as the ECU has it: coming on (or a code added) pops up; already on at the
     //      start of the drive is only a banner. Either way for MIL_SHOW_S. Only with the engine running (the
@@ -362,8 +370,8 @@ struct Watch {
         cur = gr::PullSum();
         cur.kmh0 = has(in.kmh) ? in.kmh : 0;
         cur.iat0 = in.iat;
-        for (int i = 0; i < NB; i++) binMax[i] = NOV;
-        lastGear = 0; gearMaxPsi = -99; gearMaxRpm = 0; slipSince = -1;
+        for (int i = 0; i < NB; i++) binMax[i] = binTgt[i] = NOV;
+        lastGear = 0; gearMaxPsi = -99; gearMaxRpm = 0; gearMaxTgt = NOV; slipSince = -1;
       }
     }
     if (inPull) {
@@ -403,16 +411,27 @@ struct Watch {
     if (in.gear >= 1 && in.gear <= 7 && in.gear != lastGear) {
       size_t L = strlen(p.gears);
       if (L + 3 < sizeof(p.gears)) { if (L) p.gears[L++] = '-'; p.gears[L++] = (char)('0' + in.gear); p.gears[L] = 0; }
-      lastGear = in.gear; gearMaxPsi = -99; gearMaxRpm = 0; slipSince = -1;
+      lastGear = in.gear; gearMaxPsi = -99; gearMaxRpm = 0; gearMaxTgt = NOV; slipSince = -1;
     }
     // usual-boost bins and the slip check: full pedal, 2nd gear and up
     bool full = pedalKnown ? in.pedal >= 85 : (has(in.thr) && in.thr >= 80);
     if (full && in.gear >= 2 && has(in.psi) && has(in.rpm) && in.rpm >= 2500 && in.rpm < 7500 && in.psi > 0) {
       int bi = (int)((in.rpm - 2500) / 500);
-      if (!has(binMax[bi]) || in.psi > binMax[bi]) binMax[bi] = in.psi;
-      if (in.psi > gearMaxPsi) { gearMaxPsi = in.psi; gearMaxRpm = in.rpm; }
+      if (!has(binMax[bi]) || in.psi > binMax[bi]) { binMax[bi] = in.psi; binTgt[bi] = in.tgtPsi; }
+      if (in.psi > gearMaxPsi) { gearMaxPsi = in.psi; gearMaxRpm = in.rpm; gearMaxTgt = in.tgtPsi; }
       bool falling = in.psi < gearMaxPsi - 1.5f && in.rpm > gearMaxRpm + 400;
-      if (falling) { if (slipSince < 0) slipSince = in.t; if (in.t - slipSince >= 0.2f) p.slip = true; }
+      if (falling) {
+        if (slipSince < 0) slipSince = in.t;
+        // the ECU cutting its own request does the same (the bypass opens). So wait for a target read after
+        // the fall began (every 0.45 s on boost): not slip if boost is where it was asked to be, or came
+        // down with the request
+        bool asked = false, known = true;
+        if (has(in.tgtPsi)) {
+          known = !has(in.tgtAt) || in.tgtAt > slipSince + 0.02f;
+          asked = in.psi >= in.tgtPsi - TGT_MET || (has(gearMaxTgt) && gearMaxTgt - in.tgtPsi >= gearMaxPsi - in.psi - 1.5f);
+        }
+        if (in.t - slipSince >= 0.2f && known && !asked) p.slip = true;
+      }
       else slipSince = -1;
     }
   }
@@ -423,12 +442,20 @@ struct Watch {
     p.durS = in.t - pullT0 - 0.4f;
     if (p.durS < 1.5f || !has(p.peakPsi) || p.peakPsi < 5) return;      // a blip, not a pull
     // against the usual boost: median of the bins that have history
-    float dev[NB]; int nd = 0, used = 0;
+    float dev[NB]; int nd = 0, used = 0, less = 0;
     for (int i = 0; i < NB; i++) {
       if (!has(binMax[i])) continue;
       used++;
+      // a band where the ECU asked for less than the usual boost: against what it asked for. Got it =
+      // nothing to compare there (and nothing to learn: it isn't what the car can do)
+      if (curve.n[i] >= 1 && has(binTgt[i]) && binTgt[i] < curve.psi[i] - 0.5f && binMax[i] < curve.psi[i]) {
+        if (binMax[i] >= binTgt[i] - TGT_MET) less++;
+        else if (curve.n[i] >= 3) dev[nd++] = binMax[i] - binTgt[i];
+        binMax[i] = NOV; used--; continue;
+      }
       if (curve.n[i] >= 3) dev[nd++] = binMax[i] - curve.psi[i];
     }
+    p.held = less > 0 && nd < 2;
     if (nd >= 2) {
       for (int i = 1; i < nd; i++) for (int j = i; j > 0 && dev[j] < dev[j - 1]; j--) { float x = dev[j]; dev[j] = dev[j - 1]; dev[j - 1] = x; }
       p.vsNormal = nd % 2 ? dev[nd / 2] : 0.5f * (dev[nd / 2 - 1] + dev[nd / 2]);
