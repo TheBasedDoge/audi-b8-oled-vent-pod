@@ -41,6 +41,7 @@ static void ecuAnswer(Ecu &e, const std::string &c, std::vector<Msg> &out) {
     e.stored = e.comesBack; e.pending.clear(); if (e.silentAfterClear) e.silent = true;
   }
   else if (c == "010D" && e.addr == 0x7E0) out.push_back({15, "410D" + h2(car.kmh)});
+  else if (c == "0101" && e.addr == 0x7E0) out.push_back({15, "4101" + h2((e.stored.empty() ? 0 : 0x80) + (int)e.stored.size()) + "07E100"});
   else if (c == "010C0D" && e.addr == 0x7E0) out.push_back({15, "410C0FA00D" + h2(car.kmh)});
   else if (c.substr(0, 2) == "22" && c.size() == 6) out.push_back({15, "62" + c.substr(2) + (e.addr == 0x7E0 ? "11" : "22")});
 }
@@ -118,6 +119,9 @@ int main() {
   uint32_t t0 = fakeMs; bool okp = probeCar();
   expect(!okp && asked == 6 && fakeMs - t0 < 1000, "released while looking for the car: stops at once, nothing more is sent");
   released = false;
+  printf("6. the check engine light\n");
+  fresh0(); fakeAdapter = adapter; car.eng.present = true; milAt = 0; fakeMs += 10; runMode01("0101"); expect(milAt && !milOn && milN == 0, "0101 with no codes: light off");
+  car.eng.stored = {0x310B, 0x0302}; fakeMs += 10; runMode01("0101"); expect(milOn && milN == 2, "two stored codes: light on, 2 codes");
   printf(fails ? "%d FAILED\n" : "all trouble-code flow tests passed\n", fails);
   return fails != 0;
 }

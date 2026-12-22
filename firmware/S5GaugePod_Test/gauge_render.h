@@ -840,7 +840,8 @@ static void overlays(const Data &d, int page) {
   const float y0 = 24, h = 60, w = 320;
   rect(C - w / 2 + h / 2, y0, w - h, h, c);
   disc(C - w / 2 + h / 2, y0 + h / 2, h / 2, c); disc(C + w / 2 - h / 2, y0 + h / 2, h / 2, c);
-  text(textWidth(C28, d.alertText, 1.0f) <= w - 40 ? C28 : C24, d.alertText, C, y0 + h / 2, ink, 0, 1.0f);
+  const GFont &F = textWidth(C28, d.alertText, 1.0f) <= w - 40 ? C28 : textWidth(C24, d.alertText, 1.0f) <= w - 30 ? C24 : C20;
+  text(F, d.alertText, C, y0 + h / 2, ink, 0, 1.0f);
 }
 
 // ================================================================ BOOST

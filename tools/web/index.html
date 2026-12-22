@@ -647,6 +647,7 @@ section[hidden] { display: none; }
     const o = d.obd;
     $("facts").innerHTML = [
       ["OBD", o.state + (o.rate ? `, ${o.rate.toFixed(0)} replies/s` : "")],
+      ["Check engine", !d.mil ? "not read yet" : (d.mil.on ? "On" : "Off") + (d.mil.n ? `, ${d.mil.n} code${d.mil.n > 1 ? "s" : ""} stored (OBD tab)` : "")],
       ["Logging", d.log.open ? `${d.log.file || "starting"}, ${(d.log.bytes / 1024).toFixed(0)} KB` : (!d.log.on ? "off" : d.log.held ? "stopped until the next engine start" : "waiting for the engine")],
       ["Frame rate", d.perf ? `${d.perf.fps} fps (unchanged frames are skipped), longest pause ${d.perf.gap} ms` : "--"],
       ["Sender", `${d.vsig.toFixed(3)} V, zero ${d.zero.toFixed(3)} V`],
@@ -913,7 +914,7 @@ section[hidden] { display: none; }
     "2220A1100311D6": "Oil, pre-supercharger, IC pump", "2213F213F313F4": "Knock cyl 1–3", "2213F513F613F7": "Knock cyl 4–6", "010B": "Manifold pressure (standard)",
     "0133": "Barometer", "010D": "Speed", "2210351026": "Gearbox D / S / M", "221259125A125B": "Gearbox temps", 
     "221306": "Diff temps", "222BC1": "Car clock (steering)", "2216CE16CF": "Brake pedal", "222B78": "Parking brake", "011519": "Rear O2 sensors",
-    "0621": "Catalyst self-tests", "22121C": "Odometer",
+    "0101": "Check engine light", "0621": "Catalyst self-tests", "22121C": "Odometer",
   };
   const pollMs = ms => !ms ? "--" : ms >= 10000 ? (ms / 1000).toFixed(0) + " s" : ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms";
   function pollTable(d) {

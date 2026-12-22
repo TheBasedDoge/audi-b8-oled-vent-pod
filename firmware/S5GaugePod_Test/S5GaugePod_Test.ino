@@ -812,6 +812,12 @@ static bool dtcClear() {
   Serial.println(F("[settings] clearing trouble codes"));
   return true;
 }
+// the trouble codes view: read straight away if there's no recent answer
+static void openCodes() {
+  setView = 1;
+  uint8_t st = obd::dtcState;
+  if (!obd::dtcBusy(st) && (obd::dtcStale(st) || millis() - obd::dtcAt > 30000)) dtcRead();
+}
 // (type, x, y rather than a TouchEv: the Arduino build puts its prototype above that struct)
 static void settingsTouch(uint8_t type, int x, int y) {
   struct { uint8_t type; int x, y; } ev = {type, x, y};
@@ -825,9 +831,7 @@ static void settingsTouch(uint8_t type, int x, int y) {
       toast(obd::released ? "OBD FREE FOR A PHONE" : "OBD RECONNECTING", 2500);
       Serial.printf("[settings] OBD %s\n", obd::released ? "released" : "reconnecting");
     } else if (r == 1) {
-      setView = 1;
-      uint8_t st = obd::dtcState;
-      if (!obd::dtcBusy(st) && (obd::dtcStale(st) || millis() - obd::dtcAt > 30000)) dtcRead();
+      openCodes();
     } else if (r == 2) {
       S.autoWarm = !S.autoWarm; settingsSave(prefs);
       Serial.printf("[settings] Warm-up page on a cold start: %s\n", S.autoWarm ? "on" : "off");
@@ -1063,6 +1067,7 @@ static void watchStep(uint32_t now) {
   in.obdPsi = fresh(F_MAP, ageFor(F_MAP)) ? (val[F_MAP] - baro) * 0.145038f : gr::NOV;
   in.tgtPsi = fresh(F_MAPCMD, ageFor(F_MAPCMD)) ? (val[F_MAPCMD] - baro) * 0.145038f : gr::NOV;
   in.redPsi = S.redPsi;
+  if (obd::milAt) { in.milAt = obd::milAt / 1000.0f; in.mil = obd::milOn; in.milN = obd::milN; }
   bool running = fresh(F_RPM, 1500) && val[F_RPM] > 400;
   if (!running) engineSince = 0; else if (!engineSince) engineSince = now;
   in.runSec = engineSince ? (now - engineSince) / 1000.0f + 0.01f : 0;
@@ -1169,7 +1174,7 @@ static void watchStep(uint32_t now) {
     if (top >= 0) {
       const watch::Alarm &a = gWatch.a[top];
       Serial.printf("[warn] %s (%s%s)\n", a.text, a.sev >= 2 ? "red" : "amber", a.quiet ? ", banner only" : "");
-      if (S.autoAlert && page != a.page && !a.quiet) {
+      if (S.autoAlert && a.page >= 0 && page != a.page && !a.quiet) {
         if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : basePage());
         pullUntil = 0; pullFrom = -1; launchFrom = -1;
         setPage(a.page, false);
@@ -1188,7 +1193,7 @@ static void watchStep(uint32_t now) {
       const watch::Alarm &a = gWatch.a[alertOn];
       if (a.sev > popSev || (popQuiet && !a.quiet)) {
         alertPopAt = now;
-        if (S.autoAlert && page != a.page) {
+        if (S.autoAlert && a.page >= 0 && page != a.page) {
           if (alertFrom < 0) alertFrom = launchFrom >= 0 ? launchFrom : (pullFrom >= 0 ? pullFrom : basePage());
           pullUntil = 0; pullFrom = -1; launchFrom = -1;
           setPage(a.page, false);
@@ -2001,7 +2006,13 @@ void loop() {
     // (a big warning pop-up covers Settings too: then a tap is for the warning, not for a button under it)
     bool popUp = alertOn >= 0 && (int32_t)(millis() - alertPopAt) < ALERT_POP_MS && (ev.type == 1 || ev.type == 5);
     if (page == gr::P_SETTINGS && !popUp) { settingsTouch(ev.type, ev.x, ev.y); continue; }   // (no re-zero or peak reset from there)
-    if (ev.type == 6) { openSettings(); continue; }                 // swipe up: Settings
+    if (ev.type == 6) {                              // swipe up: Settings (from the check engine message: straight to the codes, read now)
+      bool mil = alertOn == watch::A_MIL;
+      if (mil) { alertAck[alertOn] = true; alertAckSev[alertOn] = gWatch.a[alertOn].sev; alertOn = -1; }
+      openSettings();
+      if (mil) { setView = 1; dtcRead(); }
+      continue;
+    }
     if (ev.type == 7) continue;
     if (ev.type == 2 && page == gr::P_GFORCE) { gReqGLevel = true; toast("LEVELLING - HOLD STILL"); Serial.println(F("[touch] long press -> G-meter re-level")); }
     else if (ev.type == 2) { toast(requestRezero() ? "RE-ZERO" : "STOP ENGINE TO ZERO", 2500); Serial.println(F("[touch] long press -> re-zero")); }

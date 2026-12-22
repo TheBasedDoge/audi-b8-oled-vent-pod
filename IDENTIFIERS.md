@@ -45,7 +45,7 @@ Every UDS module also gives `22F197` (system name), `22F187` (part number) and `
 | `013C` / `013D` | Catalyst temperature, bank 1 / bank 2 | (A·256+B) / 10 − 40 °C | ✅ (the ECU's estimate, not a sensor: no use for cat health) |
 | `0113` | O2 sensors present | bit mask | ✅ 0x33: front and rear on each bank |
 | `0115` / `0119` | Rear O2 (after the cats), bank 1 / bank 2 | A × 0.005 V (B = trim, FF = not used) | ✅ asked together (`011519`) once a second; logged as `o2_b1s2_V`, `o2_b2s2_V` |
-| `0101` / `0141` | Monitor status, since codes cleared / this drive | byte C = tests supported, byte D = not yet complete (bit 0 catalyst, 2 evap, 5 O2 sensor, 6 O2 heater) | ✅ read with the self-tests |
+| `0101` / `0141` | Monitor status, since codes cleared / this drive | `0101` byte A = check engine light (top bit) and number of stored codes, read every 20 s; byte C = tests supported, byte D = not yet complete (bit 0 catalyst, 2 evap, 5 O2 sensor, 6 O2 heater) | ✅ read with the self-tests |
 | `ATRV` | Battery at the OBD port | adapter command | ✅ |
 | `015C` | Oil temperature | | ❌ not on this car (use `2220A1`) |
 | `010B` | Manifold pressure | | ❌ not on this car (use `0170`) |

@@ -226,6 +226,30 @@ int main() {
     idle(1.5f);
     printf("     worst shortfall %.0f psi\n", w.last.hpfpDef);
     expect(gr::has(w.last.hpfpDef) && w.last.hpfpDef > -100, "the -350 at the 2-3 shift isn't counted"); }
+  printf("standing still: fuel pressure, heat soak, check engine\n");
+  { auto stand = [&](float sec, float lp, float hp, float iat, float kmh = 0, int mil = -1, int n = 0) {
+      for (float e = 0; e < sec; e += 0.05f) { In in = base(); in.kmh = kmh; in.lpfp = lp; in.hpfp = hp; in.hpfpSet = 530; in.lpfpAt = floorf(T / 2.2f) * 2.2f; in.iat = iat;
+        in.mil = mil; in.milN = n; in.milAt = mil < 0 ? NOV : floorf(T / 20) * 20; w.step(in); T += 0.05f; } };
+    w = Watch(); w.begin(nullptr);
+    stand(60, 77, 530, 120); expect(w.top() < 0, "a normal idle: nothing");
+    stand(8, 48, 530, 120); expect(!w.a[A_LPSTOP].on, "low side 48 psi for 8 s: not yet");
+    stand(5, 48, 530, 120); expect(w.a[A_LPSTOP].on && !w.a[A_LPSTOP].quiet && w.a[A_LPSTOP].page == w.pFuel, "...for 13 s: warning, Fuel page");
+    stand(5, 77, 530, 120); expect(!w.a[A_LPSTOP].on, "back to 77: clears");
+    stand(60, 45, 530, 120, 60); expect(w.top() < 0, "45 psi at a light-throttle cruise (normal on this car): nothing");
+    stand(15, 77, 400, 120); expect(w.a[A_HPSTOP].on, "high side 400 of 530 at idle for 15 s: warning"); stand(5, 77, 530, 120);
+    { for (float e = 0; e < 15; e += 0.05f) { In in = base(); in.kmh = 0; in.lpfp = 40; in.lpfpAt = 1; w.step(in); T += 0.05f; } } expect(!w.a[A_LPSTOP].on, "one low reading held on screen for 15 s: nothing");
+    stand(5, 77, 530, 120);
+    stand(30, 77, 530, 156); expect(w.top() < 0, "intake 156 F at idle (the hottest logged): nothing");
+    stand(12, 77, 530, 182); expect(w.a[A_SOAK].on && w.a[A_SOAK].quiet, "182 F at idle: heat soak, banner only");
+    stand(10, 77, 530, 182, 40); expect(!w.a[A_SOAK].on && w.a[A_IAT].on, "driving off with it still hot: the usual intake warning takes over");
+    w = Watch(); w.begin(nullptr);
+    stand(30, 77, 530, 120, 0, 0, 0); expect(!w.a[A_MIL].on, "check engine off: nothing");
+    stand(21, 77, 530, 120, 0, 1, 1); expect(w.a[A_MIL].on && !w.a[A_MIL].quiet && w.a[A_MIL].page == -1 && !strcmp(w.a[A_MIL].note, "1 CODE: SWIPE UP"), "comes on: pops up, no page jump");
+    stand(41, 77, 530, 120, 0, 1, 1); expect(!w.a[A_MIL].on, "...and goes after 20 s, not again while it stays on");
+    stand(21, 77, 530, 120, 0, 1, 2); expect(w.a[A_MIL].on && !w.a[A_MIL].quiet, "a second code: pops up again");
+    stand(30, 77, 530, 120, 0, 0, 0); expect(!w.a[A_MIL].on, "cleared: gone");
+    w = Watch(); w.begin(nullptr); stand(10, 77, 530, 120, 0, 1, 1); expect(w.a[A_MIL].on && w.a[A_MIL].quiet, "already on at the start of a drive: a banner");
+    w = Watch(); w.begin(nullptr); for (float e = 0; e < 5; e += 0.05f) { In in = base(); in.runSec = 0; in.rpm = 0; in.mil = 1; in.milN = 0; in.milAt = 1; w.step(in); T += 0.05f; } expect(!w.a[A_MIL].on, "ignition on, engine off (lamp test): nothing"); }
   printf(fails ? "%d FAILED\n" : "all watcher tests passed\n", fails);
   return fails != 0;
 }

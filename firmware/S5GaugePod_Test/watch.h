@@ -36,6 +36,7 @@ struct In {
   float afrAt = NOV, lpfpAt = NOV;                   // when the AFR / low-side reading was taken (s, same clock as t)
   float redPsi = 20;
   float runSec = 0;                                  // engine running this long (s)
+  int   mil = -1, milN = 0; float milAt = NOV;       // check engine light: -1 not known, 0 off, 1 on; stored codes; when it was read
 };
 
 // ---------------------------------------------------------------- thresholds
@@ -53,12 +54,20 @@ static const float BOOST_SETTLE_S = 1.0f;            // on boost this long befor
 // Cats: the ECU's modelled temperature. Hard pulls on this car reach about 1750 F (its own
 // component protection); amber above that, red well above it.
 static const float CAT_AMBER = 1800, CAT_RED = 1850; // degF (982 / 1010 degC)
+// At a standstill (any boost warning above can't see it): both pressures are steady there. 24 drives: the
+// low side never under 61 psi, the high side never more than 1.4 s short of its target by 15 %. While
+// driving at light throttle the ECU lets the low side sag to 42-50 for up to 23 s, so only stopped.
+static const float LPFP_STOP_LO = 55, HP_STOP_FRAC = 0.85f, FUEL_STOP_S = 10;
+// Heat soak: intake air this hot with the car standing (the usual intake warning only counts moving; the
+// longest logged idle, 37 minutes, reached 156). 180 F after 90 minutes came with a fuel pressure code.
+static const float SOAK_AMBER = 170;
+static const float MIL_SHOW_S = 20;                  // how long the check engine message stays up
 static const float HPFP_MIN_SET = 1200;              // fuel pump check only under load (at idle it lags its target and it doesn't matter)
 
 // ---------------------------------------------------------------- warnings
-enum Id { A_BOOST, A_CLT, A_OIL, A_IAT, A_BAT, A_KNOCK, A_LEAN, A_HPFP, A_LPFP, A_IDC, A_CAT, A_PULL, A_N };
+enum Id { A_BOOST, A_CLT, A_OIL, A_IAT, A_BAT, A_KNOCK, A_LEAN, A_HPFP, A_LPFP, A_IDC, A_CAT, A_PULL, A_LPSTOP, A_HPSTOP, A_SOAK, A_MIL, A_N };
 struct Alarm {
-  int   page = 0, sev = 0;                           // sev: 0 off, 1 amber, 2 red
+  int   page = 0, sev = 0;                           // sev: 0 off, 1 amber, 2 red. page -1: no page of its own (no jump)
   bool  on = false;
   float since = -1, clearSince = -1, onAt = 0;       // condition true since / false since
   char  text[32] = "";                              // one line (banner, web page, serial log)
@@ -133,6 +142,17 @@ struct Watch {
   // next sample: log_0047 fell 13 -> 4.6 psi in 0.12 s, between two rate updates; a shift dips 2-3 psi)
   float psiHi = -99, psiHiT = -1;
   static constexpr float LIFT_DROP_PSI = 4.0f;
+
+  // separate readings in a row past a limit, and since when
+  struct Run { float at = -1, t0 = -1; int n = 0;
+    float secs(bool past, float readAt, float t) {     // how long it's been past it (0 = isn't, or under 3 readings yet)
+      if (!past) { n = 0; t0 = -1; return 0; }
+      if (t0 < 0) t0 = t;
+      if (readAt != at) { at = readAt; n++; }
+      return n >= 3 ? t - t0 : 0;
+    } };
+  Run lpStop, hpStop;
+  int   milWas = -1, milNWas = 0; float milSeen = NOV; // the check engine light at the last reading
 
   void begin(const Curve *saved) {
     if (saved && saved->magic == CURVE_MAGIC) curve = *saved;
@@ -274,7 +294,7 @@ struct Watch {
       if (!shortNow) hpShortN = 0;
       else if (at != hpShortAt) { hpShortAt = at; hpShortN++; }
       bool bad = shortNow && hpShortN >= 2;
-      snprintf(b, sizeof(b), "FUEL PUMP %.0f OF %.0f PSI", okSet ? in.hpfp : 0.0f, okSet ? in.hpfpSet : 0.0f);
+      snprintf(b, sizeof(b), "FUEL PUMP %.0f PSI", okSet ? in.hpfp : 0.0f);
       { char n[24]; snprintf(n, sizeof(n), "TARGET %.0f", okSet ? in.hpfpSet : 0.0f); pop("FUEL PUMP", okSet ? in.hpfp : 0.0f, 0, "PSI", n); }
       judge(A_HPFP, t, bad, okSet && in.hpfp < in.hpfpSet * 0.92f, 2, 0.6f, 1, pFuel, b); }
     { bool hpShort = has(in.hpfp) && has(in.hpfpSet) && in.hpfpSet >= HPFP_MIN_SET && in.hpfp < in.hpfpSet * 0.92f;
@@ -284,7 +304,7 @@ struct Watch {
       bool fullPedal = !has(in.pedal) || in.pedal >= 80;
       bool bad = onBoost && has(in.lpfp) && in.lpfp < LPFP_LO && ((lpLowN >= 2 && fullPedal) || hpShort);   // stays low, or starves the high side
       snprintf(b, sizeof(b), "LOW SIDE FUEL %.0f PSI", has(in.lpfp) ? in.lpfp : 0.0f);
-      pop("LOW SIDE FUEL", has(in.lpfp) ? in.lpfp : 0.0f, 0, "PSI");
+      pop("LOW SIDE", has(in.lpfp) ? in.lpfp : 0.0f, 0, "PSI", "FUEL PRESSURE");
       judge(A_LPFP, t, bad, has(in.lpfp) && in.lpfp < LPFP_LO + 5, 1, 0.5f, 2, pFuel, b); }
     { bool bad = has(in.idc) && in.idc >= IDC_AMBER;
       snprintf(b, sizeof(b), "INJECTORS %.0f%%", has(in.idc) ? in.idc : 0.0f);
@@ -296,6 +316,39 @@ struct Watch {
       snprintf(b, sizeof(b), "CAT %d %.0f\xc2\xb0" "F", bank, hot);
       { char n[24]; snprintf(n, sizeof(n), "BANK %d", bank); pop("CATALYST", hot, 0, "\xc2\xb0" "F", n); }
       judge(A_CAT, t, bad, hot >= CAT_AMBER - 50, hot >= CAT_RED ? 2 : 1, 5, 5, pHeat, b); }
+    // ---- standing still: fuel pressure and heat soak
+    { bool stopped = running && in.runSec > 20 && has(in.kmh) && in.kmh < 2;
+      float at = has(in.lpfpAt) ? in.lpfpAt : t;       // both pressures come in one request
+      float lowS = lpStop.secs(stopped && has(in.lpfp) && in.lpfp < LPFP_STOP_LO, at, t);
+      snprintf(b, sizeof(b), "LOW SIDE FUEL %.0f PSI", has(in.lpfp) ? in.lpfp : 0.0f);
+      pop("LOW SIDE", has(in.lpfp) ? in.lpfp : 0.0f, 0, "PSI", "FUEL, USUALLY 75");
+      judge(A_LPSTOP, t, lowS >= FUEL_STOP_S, stopped && has(in.lpfp) && in.lpfp < LPFP_STOP_LO + 5, 1, 0, 3, pFuel, b);
+      bool okSet = has(in.hpfp) && has(in.hpfpSet) && in.hpfpSet > 400;
+      float hpS = hpStop.secs(stopped && okSet && in.hpfp < in.hpfpSet * HP_STOP_FRAC, at, t);
+      snprintf(b, sizeof(b), "FUEL PUMP %.0f PSI", okSet ? in.hpfp : 0.0f);
+      { char n[24]; snprintf(n, sizeof(n), "AT IDLE, TARGET %.0f", okSet ? in.hpfpSet : 0.0f); pop("FUEL PUMP", okSet ? in.hpfp : 0.0f, 0, "PSI", n); }
+      judge(A_HPSTOP, t, hpS >= FUEL_STOP_S, stopped && okSet && in.hpfp < in.hpfpSet * 0.92f, 1, 0, 3, pFuel, b); }
+    { bool slow = running && in.runSec > 60 && has(in.kmh) && in.kmh <= 15;
+      snprintf(b, sizeof(b), "HEAT SOAK %.0f\xc2\xb0" "F", has(in.iat) ? in.iat : 0.0f);
+      pop("HEAT SOAK", has(in.iat) ? in.iat : 0.0f, 0, "\xc2\xb0" "F", "INTAKE");
+      judge(A_SOAK, t, slow && has(in.iat) && in.iat >= SOAK_AMBER, slow && has(in.iat) && in.iat >= SOAK_AMBER - 10, 1, 10, 5, pTemps, b);
+      a[A_SOAK].quiet = a[A_SOAK].on; }                // a banner, never the big pop-up
+    // ---- the check engine light, as the ECU has it: coming on (or a code added) pops up; already on at the
+    //      start of the drive is only a banner. Either way for MIL_SHOW_S. Only with the engine running (the
+    //      lamp test at ignition on isn't a fault).
+    { Alarm &x = a[A_MIL];
+      if (running && in.runSec > 3 && in.mil >= 0 && in.milAt != milSeen) {
+        milSeen = in.milAt;
+        bool fresh = in.mil == 1 && (milWas == 0 || (milWas == 1 && in.milN > milNWas)), first = in.mil == 1 && milWas < 0;
+        if (fresh || first) {
+          x.on = true; x.sev = 1; x.onAt = t; x.page = -1; x.quiet = first;
+          snprintf(x.text, sizeof(x.text), "CHECK ENGINE LIGHT");
+          snprintf(x.title, sizeof(x.title), "CHECK ENGINE"); x.value[0] = 0; x.unit[0] = 0;
+          if (in.milN > 0) snprintf(x.note, sizeof(x.note), "%u CODE%s: SWIPE UP", (unsigned)in.milN % 128, in.milN == 1 ? "" : "S"); else snprintf(x.note, sizeof(x.note), "SWIPE UP FOR THE CODES");
+        }
+        milWas = in.mil; milNWas = in.milN;
+      }
+      if (x.on && (t - x.onAt > MIL_SHOW_S || milWas != 1)) { x.on = false; x.sev = 0; } }
     // A_PULL: set by the pull summary below, shown for 10 s
     if (a[A_PULL].on && t - a[A_PULL].onAt > 10) { a[A_PULL].on = false; a[A_PULL].sev = 0; }
 
@@ -403,7 +456,7 @@ struct Watch {
       Alarm &x = a[A_PULL];
       x.on = true; x.sev = p.slip ? 2 : 1; x.onAt = in.t; x.page = pPull;
       if (p.slip) {
-        snprintf(x.text, sizeof(x.text), "%s", "BOOST FELL: BELT SLIP?");
+        snprintf(x.text, sizeof(x.text), "%s", "BOOST FELL: BELT?");
         snprintf(x.title, sizeof(x.title), "BELT SLIP?"); x.value[0] = 0; x.unit[0] = 0; x.note[0] = 0;
       } else {
         snprintf(x.text, sizeof(x.text), "BOOST %.1f PSI LOW", -p.vsNormal);

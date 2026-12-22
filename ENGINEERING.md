@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.3.3 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.3.4 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -361,12 +361,16 @@ The Temps, Engine, System and Overview pages use these as soon as they arrive. U
 | Coolant | 230 °F (red) | Temps |
 | Boost | at the red zone (`redPsi`), red | Boost |
 | Oil | 260 °F amber, 280 °F red | Overview |
-| Intake after the intercooler | 150 °F, only when moving above 15 km/h and running for a minute (heat soak at a stop is normal) | Temps |
+| Intake after the intercooler | 150 °F, only when moving above 15 km/h and running for a minute (heat soak at a stop has its own, below) | Temps |
+| Heat soak | intake 170 °F or more for 10 s while stopped or crawling (up to 15 km/h), after a minute running; **banner only**, clears under 160 °F. The hottest logged stop reached 156 °F | Temps |
 | Battery | below 12.0 V or above 15.2 V, after 90 s running | System |
 | Knock | New retard under real load (more than 8 psi, or the pedal at 80 % or more) with a steady foot (the pedal past 40 % for a second, at 60 % or more), and not lifting off (the pedal under 40 %, boost falling faster than 20 psi a second, or more than 4 psi under its highest of the last half second). Part-throttle tip-ins in the low gears read −3 to −5.6° on cylinder 6 again and again (logs 36–48), never with the foot held down, and a lift reads knock as boost falls away; neither counts: −3° on any cylinder amber, −4.5° red, at once. The ECU holds a cylinder's retard and eases it off slowly, so only retard that gets worse under load counts; a value carried over from part throttle doesn't (the S5 shows −5.6° on cylinder 6 in 1st-gear tip-ins at 0–5 psi, again and again: most likely the knock sensor hearing the driveline) | Fuel |
 | Lean | AFR 1.0 or more leaner than the ECU commands, after 1 s on boost (above 3 psi) with the pedal at 50 %+, red. Readings of 20+ (29.4 is the wideband in a fuel cut) don't count: at light boost the 3.0T runs 14.7 on purpose, and the AFR is polled about once a second, so the first reading after a tip-in is from before it | Fuel |
 | High-pressure fuel pump | below 85 % of its target on two separate readings, on boost with the target at 1,200 psi or more, red (one reading as the target jumps at a downshift tip-in isn't a fault: log_0036 read 1261 of 1494, then 1623 of 1631) (at idle it lags its low target, which doesn't matter) | Fuel |
 | Low-pressure fuel pump | below 40 psi on boost | Fuel |
+| Low side at a standstill | below 55 psi for 10 s and at least three separate readings, car stopped, 20 s after the start; amber, clears at 60 psi | Fuel |
+| High-pressure pump at a standstill | below 85 % of its target for 10 s and at least three separate readings, car stopped; amber | Fuel |
+| Check engine light | the light coming on, or another code being stored while it's on: pop-up. Already on when the drive starts: banner only. Shown for 20 s; swipe up while it shows opens the trouble codes | (stays put) |
 | Injector duty | 90 % | Fuel |
 | Catalyst | 1800 °F amber, 1850 °F red, for 5 s (the ECU's modelled temperature; hard pulls on this car reach about 1750 °F, which is normal) | Heat |
 | Belt slip | boost falling while RPM rises in the same gear (red) | Pull |
@@ -375,6 +379,8 @@ The Temps, Engine, System and Overview pages use these as soon as they arrive. U
 The lean, catalyst and fuel pump limits were recalibrated on two drives (`log_0007`, `log_0008`): the first versions raised about 25 false warnings across them, the current ones none, while still catching the real cases in `tools/watch_test.cpp`. `tools/watch_replay.cpp` replays any log through the watcher and prints the warnings and pull summaries it would have shown: `./watch_replay log_0008.csv`.
 
 AFR readings taken during a gear change don't count for the lean warning or the pull summary (the ECU cuts fuel for a full-throttle shift: one 1→2 shift read 17.2 AFR on bank 1, the next reading 11.9). The low-side fuel warning needs two separate low readings in a row on boost at 80 % pedal or more, or a low reading while the high-pressure pump is short of its target. At part throttle the ECU runs the low side on demand and it can lag a roll-on for a few seconds (log_0038: 29–36 psi at 35–62 % pedal for 3 s with the high side on target, then 94 psi); at full pedal it never went under 55 psi. The lean warning likewise needs two separate readings over target (one reading as the ECU drops its target at the start of boost isn't a lean). Fuel pressure and AFR samples taken during a gear change (RPM falling fast, and 0.5 s after; judged by when the reading was taken, since a fuel reading from mid-shift is still held a second later: log_0048 showed −241 psi from a 2→3 shift) are left out of the pull summary: the high-pressure pump's target jumps at a shift and the reading lags it (one 2→3 shift showed −350 psi for a moment). Each limit has to hold for a short time before it shows (instant for knock), and clear for a few seconds before the banner goes, so a single odd reading doesn't flash it.
+
+**Fuel pressure at idle, heat soak and the check engine light.** Added after a low fuel pressure code that set at the end of a 90-minute idle with intake air over 180 °F, with the pod not plugged in. The boost rules can't see that. In 24 saved drives the low side never read under 61 psi at a standstill and the high side was never more than 15 % short of its target for longer than 1.4 s, so the standstill limits raise nothing on any of them (log_0008's fuel columns are swapped, an early log; the replay reads them right). While *driving* at light throttle the low side does sit at 42–50 psi for up to 23 s with the high side on target, so that rule only counts with the car stopped. The light and the number of stored codes come from `0101` (byte A) every 20 s, not during a pull, and count only with the engine running (the lamp test at ignition on isn't a fault).
 
 **Pulls.** A pull starts at 80 % pedal or more with the sender above 2 psi and ends 0.4 s after the pedal drops below 50 %. It counts if it lasted 1.5 s and peaked at 5 psi or more. The lift-off isn't included. Each one fills the Pull page and the *Last pull* card, the last 10 are listed on the web page, and a `[pull]` line goes to the serial log. With *Show the pull summary* on, the pod shows the Pull page for 8 s after each pull, then goes back.
 
@@ -705,6 +711,14 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.3.4 (2026-12-21)
+
+- **Fuel pressure at a standstill**: a warning when the low side stays under 55 psi, or the high side more than 15 % short of its target, for 10 s with the car stopped. Until now fuel pressure was only judged on boost.
+- **Heat soak**: a banner when the intake reaches 170 °F while stopped.
+- **Check engine light**: a pop-up when it comes on or another code is stored; swipe up while it shows for the codes. Also on the web page's Live tab.
+- Names for Audi's own low-side fuel codes: P310B, P125B, P129E, P129F, and P008A, P008B, P2540.
+- Fixed: with the Audi font, the fuel pump banner and the *LOW SIDE FUEL* pop-up title ran past their edges. Both are shorter, and a banner that is still too long uses a smaller size.
 
 ### 1.3.3 (2026-12-21)
 

@@ -46,6 +46,7 @@ int main() {
   expect(dtcn::name(0x0302) && !strcmp(dtcn::name(0x0302), "CYL 2 MISFIRE"), "P0302: CYL 2 MISFIRE");
   expect(dtcn::name(0x2187) && !strcmp(dtcn::name(0x2187), "LEAN AT IDLE B1"), "P2187: LEAN AT IDLE B1");
   expect(dtcn::name(0xC101) != nullptr, "U0101 listed");
+  dtcn::text(0x310B, c); expect(!strcmp(c, "P310B") && dtcn::name(0x310B), "P310B (Audi: low side fuel pressure): listed");
   expect(dtcn::name(0x1261) == nullptr, "P1261 (maker's code): not listed");
   bool sorted = true;
   for (int i = 1; i < dtcn::N_NAMES; i++) if (dtcn::NAMES[i].raw <= dtcn::NAMES[i - 1].raw) { sorted = false; printf("     out of order at %d (0x%04X)\n", i, dtcn::NAMES[i].raw); }

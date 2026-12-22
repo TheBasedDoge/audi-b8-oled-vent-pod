@@ -40,11 +40,11 @@ FEEDS = {
     "2213A5": ["F_INJ"], "2220A1100311D6": ["F_OIL", "F_PRESC", "F_ICPUMP"], "2213F213F313F4": ["F_KNOCK"],
     "2213F513F613F7": ["F_KNOCK"], "0133": ["F_BARO"], "2210351026": ["F_GSPORT", "F_GPROG"],
     "221259125A125B": ["F_GBT1", "F_GBT2", "F_GBT3"], "221306": ["F_DIFT1", "F_DIFT2"],
-    "2216CE16CF": ["F_BRAKE1", "F_BRAKE2"], "222B78": ["F_EPB"], "011519": ["F_O2B1S2", "F_O2B2S2"],
+    "2216CE16CF": ["F_BRAKE1", "F_BRAKE2"], "222B78": ["F_EPB"], "011519": ["F_O2B1S2", "F_O2B2S2"], "0101": [],
 }
 
 # as pullPaused() / stoppedOnly() in obd_ble.h
-def paused(it): return it["kind"] in (1, 3, 4, 5, 6, 7, 9) or (it["kind"] == 0 and it["pid"] in (0x05, 0x33, 0x15, 0x11))
+def paused(it): return it["kind"] in (1, 3, 4, 5, 6, 7, 9) or (it["kind"] == 0 and it["pid"] in (0x05, 0x33, 0x15, 0x11, 0x01))
 def stopped_only(it): return it["kind"] == 8 or (it["kind"] == 2 and it["did0"] == 0x16CE)
 def cost(it):
     switches = {3: 2, 5: 4, 8: 4, 6: 7}.get(it["kind"], 0)

@@ -80,6 +80,10 @@ static volatile uint32_t selfAt = 0;
 static volatile bool selfReq = false, selfBusy = false;
 static uint8_t monSince[4], monDrive[4];
 static volatile bool monKnown = false;
+// The check engine light and the number of stored codes, as the engine has them (0101, byte A), every 20 s
+static volatile bool milOn = false;
+static volatile uint8_t milN = 0;
+static volatile uint32_t milAt = 0;
 // Misfire counts per cylinder (Mode 06 monitor IDs A2..A7 = cylinders 1..6): test 0C = this drive,
 // 0B = the ECU's average over the last 10 drives (EWMA). Read once a minute at cruise if the ECU
 // lists them (06A0); -1 = not read.
@@ -527,7 +531,7 @@ static const uint32_t PULL_PAUSE_MAX = 20000;
 static bool pullPaused(const Slow &s) {
   switch (s.kind) {
     case 1: case 3: case 4: case 5: case 6: case 7: case 9: return true;   // battery, gearbox, odometer, diff, clock, cat tests, misfires
-    case 0: return s.pid == 0x05 || s.pid == 0x33 || s.pid == 0x15 || s.pid == 0x11;   // coolant, barometer, rear O2, throttle plate
+    case 0: return s.pid == 0x05 || s.pid == 0x33 || s.pid == 0x15 || s.pid == 0x11 || s.pid == 0x01;   // coolant, barometer, rear O2, throttle plate, check engine
   }
   return false;
 }
@@ -596,6 +600,8 @@ static Slow slowList[] = {
   {"222B78", 0, 3000, 0, 0, 8, 0, 1, {0x2B78}, {1}},
   // rear O2 sensors (after the cats), both in one request: every 3 s
   {"011519", 0x15, 3000, 0, 0, 0, 0},                // (the log only)
+  // the check engine light and how many codes are stored
+  {"0101", 0x01, 20000, 0, 0, 0, 0},
   // the ECU's catalyst test results (Mode 06) and monitor status: every 5 minutes
   {"0621", 0, 300000, 0, 0, 7, 0},
   // odometer, engine (4 bytes, km): once a minute
@@ -781,6 +787,7 @@ static void store(const obdp::PidVal &v) {
     if (obdp::boostCommand(v, k)) { val[F_MAPCMD] = k; valAt[F_MAPCMD] = millis(); }
     return;
   }
+  if (v.pid == 0x01) { milOn = v.b[0] & 0x80; milN = v.b[0] & 0x7F; milAt = millis(); return; }   // check engine light, stored codes
   if (f >= 0) { val[f] = x; valAt[f] = millis(); }
 }
 

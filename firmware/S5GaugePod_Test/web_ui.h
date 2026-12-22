@@ -98,6 +98,7 @@ static void hLive() {
     s += "],\"avg\":["; for (int c = 0; c < 6; c++) { if (c) s += ","; int v = obd::misAvg[c]; s += v >= 0 ? String(v) : String("null"); }
     s += "]}";
   }
+  s += ",\"mil\":"; if (obd::milAt) { s += "{\"on\":"; s += obd::milOn ? "true" : "false"; s += ",\"n\":"; s += (int)obd::milN; s += "}"; } else s += "null";
   s += ",\"runs\":"; s += runsVer;
   s += ",\"hv\":"; s += healthVer;
   s += ",\"cold\":"; s += gr::has(gColdOilF) ? jnum(gColdOilF, 0) : String("null");
