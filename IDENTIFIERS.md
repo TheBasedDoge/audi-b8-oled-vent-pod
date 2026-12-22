@@ -18,7 +18,7 @@ Addresses: the pod asks on the first address and the module answers on the secon
 | Sport differential | 71D → 787 | 4 Wheel Drive | 1000–2FFF |
 | Electronic parking brake | 752 → 7BC | EPB-4 | 1000–2FFF |
 
-ABS, the gateway, the instrument cluster and the MMI don't answer, most likely because they use VW's older TP2.0 protocol, which an ELM327 can't speak. Found with the OBD tab's **Find modules** (a `3E00` tester-present to 700–795 and 7E0–7E7).
+ABS, the gateway, the instrument cluster and the MMI don't answer, most likely because they use VW's older TP2.0 protocol (ABS and the adaptive dampers do, read with a CANable in 2026-12). An ELM327 needs its raw CAN mode for that; the OBD tab's **Damper test** tries it. Found with the OBD tab's **Find modules** (a `3E00` tester-present to 700–795 and 7E0–7E7).
 
 Modules other than 7E0–7E7 answer on their address + 0x6A. The pod sets `ATSH` (send to), `ATCRA` (listen on), and for long answers `ATFCSH` / `ATFCSD300000` / `ATFCSM1` (flow control), then goes back to the engine (`ATSH7E0`, `ATCRA`, `ATFCSM0`). Some modules answer `7F 22 78` ("busy, answer coming") first; the real answer follows in the same reply.
 

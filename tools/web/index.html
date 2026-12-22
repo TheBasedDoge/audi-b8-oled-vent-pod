@@ -376,13 +376,19 @@ section[hidden] { display: none; }
     <div class="row"><button id="b-dtc">Read codes</button><button id="b-dtcclr">Clear codes</button></div>
     <p class="note" id="dtc-status"></p>
     <div id="dtc-list"></div>
+    <h2>Damper test</h2>
+    <p class="note">Checks whether this adapter can read the adaptive dampers (valve currents, ride heights, mode), which use an older Audi protocol. It only reads. It runs for 4 minutes: two on the dampers alone, then two with the engine's RPM, speed, coolant and oil asked in between. Start it parked; you can drive once it's running, and the valve currents only show then.</p>
+    <p class="note"><b>Most of the pod's warnings are off while it runs</b> (knock, lean, fuel, temperatures); the boost warning stays. Going over 5 psi ends the test, so they're back for a pull.</p>
+    <div class="row"><button id="b-damp">Start the test</button><button id="b-dampcsv" style="display:none">Save the readings</button></div>
+    <p class="note" id="damp-status"></p>
+    <dl class="facts" id="damp-facts"></dl>
     <h2>ECU self-tests</h2>
     <p class="note">The engine computer tests the catalysts, O2 sensors, valve timing and evap system itself and keeps each result with its pass/fail limits. This reads them all (a second or two). A test only has a real result once the ECU has run it since the codes were last cleared, usually during a steady cruise.</p>
     <div class="row"><button id="b-self">Read self-tests</button></div>
     <p class="note" id="st-status"></p>
     <div id="st-list"></div>
     <h2>Modules on the car</h2>
-    <p class="note">Asks every diagnostic address which modules answer (about a minute; the gauges pause), then each one its name. Modules that use VW's older TP2.0 protocol won't show up: an ELM327 can't talk to them. Any module listed here can be asked from the console (<code>710:22F190</code>) or scanned below.</p>
+    <p class="note">Asks every diagnostic address which modules answer (about a minute; the gauges pause), then each one its name. Modules that use VW's older TP2.0 protocol won't show up (the damper test above tries one of those). Any module listed here can be asked from the console (<code>710:22F190</code>) or scanned below.</p>
     <div class="row"><button id="b-mods">Find modules</button></div>
     <div id="md-list"></div>
     <h2>Find an identifier</h2>
@@ -443,7 +449,7 @@ section[hidden] { display: none; }
     for (const t of ["live", "runs", "health", "svc", "logs", "set", "obd"]) $("tab-" + t).hidden = t !== tab;
     if (tab === "svc") loadSvc();
     if (tab === "health") loadHealth();
-    if (tab === "obd") { loadSelf(); loadDtc(); }
+    if (tab === "obd") { loadSelf(); loadDtc(); loadDamp(); }
     if (tab === "logs") loadLogs();
     if (tab === "runs") loadRuns();
     if (tab === "set") loadSettings();
@@ -1048,6 +1054,46 @@ section[hidden] { display: none; }
     if (!confirm("Clear the trouble codes in the engine and gearbox? This also resets the readiness monitors. (The car must be stopped; the engine can be running.)")) return;
     const r = await post("/api/dtc", { do: "clear" }); if (!r.ok) { toast(r.error || "Not cleared"); return; } dtcClearing = true; setTimeout(loadDtc, 300);
   };
+
+  // ---------------------------------------------------------- damper test
+  let dampTimer = 0, dampRan = false;
+  function dampVerdict(d) {
+    const [a, b] = d.parts, reads = a.reads + b.reads, rate = p => p.ms ? p.reads / (p.ms / 1000) : 0;
+    if (!d.opens) return "It didn't work: " + d.msg + ".";
+    if (!reads) return "The channel opened, but no readings came through: " + d.msg + ".";
+    if (reads < 20) return "Too few readings to judge (" + d.msg + ").";
+    const per = d.drops / (reads / 100);
+    return (d.drops === 0 ? "It works, with no dropouts" : per < 1 ? `It works, with ${d.drops} dropout${d.drops > 1 ? "s" : ""}` : `It's unstable: ${d.drops} dropouts`) +
+      `. ${rate(a).toFixed(1)} readings a second on the dampers alone` + (b.reads ? `, ${rate(b).toFixed(1)} with the engine in between.` : ".") + (d.msg && d.msg !== "finished" ? ` (${d.msg[0].toUpperCase() + d.msg.slice(1)}.)` : "");
+  }
+  async function loadDamp() {
+    clearTimeout(dampTimer);
+    let d; try { d = await get("/api/damper"); } catch (e) { if (dampRan) dampTimer = setTimeout(loadDamp, 2000); return; }
+    dampRan = d.on;
+    $("b-damp").textContent = d.on ? "Stop the test" : "Start the test";
+    $("b-damp").dataset.on = d.on ? "1" : "";
+    $("b-dampcsv").style.display = d.on || !d.rows ? "none" : "";
+    const any = d.opens || d.msg || d.on;
+    $("damp-status").textContent = !any ? "" : d.on ? (d.secs < d.half ? `Dampers alone: ${d.secs} of ${d.half} s.` : `With the engine in between: ${Math.min(d.secs - d.half, d.half)} of ${d.half} s.`) + (d.opens ? "" : " Opening the channel…") : dampVerdict(d);
+    const vals = (i, dec, u) => { const x = d.v[i]; return x.age == null ? "--" : x.v.filter(v => v != null).map(v => v.toFixed(dec)).join(" / ") + " " + u + (d.on && x.age > 5 ? ` (${x.age} s ago)` : ""); };
+    const mode = d.v[2].v[0] == null ? "--" : ({ 1: "Comfort", 2: "Auto", 3: "Dynamic" })[Math.round(d.v[2].v[0])] || `value ${d.v[2].v[0]}`;
+    const part = p => p.tries ? `${p.reads} of ${p.tries} answered, ${p.ms ? (p.reads / (p.ms / 1000)).toFixed(1) : "--"} a second<br><small>answer ${p.ans} ms (longest ${p.ansMax}), with the acknowledge ${p.all} ms, longest gap ${p.gap} ms</small>` : "--";
+    $("damp-facts").innerHTML = !d.opens ? "" : [
+      ["Valve currents 1–4", vals(0, 2, "A") + (d.hi ? `<br><small>seen ${d.lo.toFixed(2)} to ${d.hi.toFixed(2)} A</small>` : "")],
+      ["Ride heights 1–4", vals(1, 0, "%")], ["Mode", mode], ["Temperatures", vals(3, 0, "°C")],
+      ["Dampers alone", part(d.parts[0])],
+      ["Engine in between", part(d.parts[1]) + (d.parts[1].engTries ? `<br><small>engine answered ${d.parts[1].engOk} of ${d.parts[1].engTries}</small>` : "")],
+      ["Dropouts", `${d.drops}<br><small>${d.resends} frames sent again, ${d.late} answers cut short, the module waits ${d.t1} ms for the pod</small>`],
+    ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+    if (d.on) dampTimer = setTimeout(loadDamp, 1000);
+  }
+  $("b-damp").onclick = async () => {
+    if ($("b-damp").dataset.on) { await post("/api/damper", { do: "stop" }); toast("Stopping"); setTimeout(loadDamp, 800); return; }
+    if (!confirm("Start the damper test? For up to 4 minutes the pod's knock, lean, fuel and temperature warnings are off. Unplug VCDS or the CANable first.")) return;
+    const r = await post("/api/damper", { do: "start" }); if (!r.ok) { toast(r.error || "Not started"); return; }
+    dampRan = true; setTimeout(loadDamp, 600);
+  };
+  $("b-dampcsv").onclick = () => { location.href = "/damper.csv"; };
 
   // ---------------------------------------------------------- health trends
   // /health.bin: a 16-byte header, then 74-byte records (firmware health.h, little-endian)

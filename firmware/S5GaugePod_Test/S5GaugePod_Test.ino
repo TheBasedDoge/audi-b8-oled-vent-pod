@@ -800,11 +800,12 @@ static void closeSettings() {
 static void dtcRead() {
   if (obd::released) { obd::dtcSet(obd::D_FAIL, "OBD is released"); return; }
   if (obd::state != obd::S_RUN) { obd::dtcSet(obd::D_FAIL, "OBD not connected"); return; }
+  if (obd::dampOn) { obd::dtcSet(obd::D_FAIL, "damper test running"); return; }
   obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1;
 }
 // Engine running is fine (Mode 04 is accepted with it running on this car); moving isn't.
 static bool dtcClear() {
-  if (obd::state != obd::S_RUN || obd::released) { toast("OBD NOT CONNECTED", 2500); return false; }
+  if (obd::state != obd::S_RUN || obd::released || obd::dampOn) { toast(obd::dampOn ? "DAMPER TEST RUNNING" : "OBD NOT CONNECTED", 2500); return false; }
   guard::Parked pk = guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], true);   // (the OBD task asks the speed again)
   if (pk != guard::PARKED_OK) { toast(pk == guard::PARKED_MOVING ? "STOP THE CAR TO CLEAR" : "NO SPEED: TRY AGAIN", 2500); return false; }
   obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
@@ -1377,6 +1378,7 @@ static void renderFrame(uint32_t now) {
   // status line
   status[0] = 0;
   if (demo) { strlcpy(status, hasADS ? "DEMO" : "DEMO \xc2\xb7 NO ADS1115", sizeof(status)); d.statusWarn = true; }
+  else if (obd::dampOn) { strlcpy(status, "DAMPER TEST: NO WARNINGS", sizeof(status)); d.statusWarn = true; }   // on every page: OBD polling is paused
   else if (gBoostObd && (page == gr::P_BOOST || page == gr::P_OVERVIEW)) {
     strlcpy(status, hasADS ? "SENDER FAULT: BOOST FROM OBD" : "BOOST FROM OBD", sizeof(status)); d.statusWarn = hasADS;
   }
@@ -2245,6 +2247,7 @@ void loop() {
     // sender with no power or signal (0 V) in the first moments before the fault check catches it.
     bool engineOn = !S.logEngineOnly || (rpmOk ? val[F_RPM] > 300 :
                     (hasADS && !gDemo && !gSensorFault && now > 3000 && gPsiFilt < -3.0f && gPsiFilt > -13.5f));
+    if (obd::dampOn && logx::active) engineOn = true;      // no RPM during the damper test: don't end the drive's log over it
     char line[480], f[27][12];
     auto fv = [&](int i, int fld, int dec) { if (fresh(fld, ageFor(fld))) dtostrf(val[fld], 0, dec, f[i]); else f[i][0] = 0; };
     // the same windows as the pages (see AGE_* in obd_ble.h): a held value, not a gap, between readings

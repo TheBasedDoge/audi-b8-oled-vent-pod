@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.3.2 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.3.3 (2026-12-21). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -284,6 +284,7 @@ Built with esp32 core 3.3.12, GFX Library 1.6.9 and Adafruit ADS1X15 2.6.2. The 
 | `service.h` | The maintenance minder: jobs, intervals, last done, history, what's due (tested by `tools/service_test.cpp`; see *Maintenance minder*) |
 | `drive_sum.h` | Drive summaries for the Logs tab, worked out from each log (tested by `tools/drive_sum_test.cpp`, which also sums up a real log: `./drive_sum_test log_0151.csv`) |
 | `guards.h` | When a manual re-zero, a firmware update or a scan may go ahead, and the sender trim's limits (tested by `tools/guards_test.cpp`) |
+| `tp20.h` | VW TP2.0, the older VW diagnostic transport: joining its frames and decoding a measuring block (tested by `tools/damper_test.cpp`, which also runs the whole damper test against a simulated adapter and module) |
 | `dtc_names.h` | Short names for about 200 common generic trouble codes (P0302 CYL 2 MISFIRE …), sorted for a binary search; the codes' text form (tested by `tools/dtc_test.cpp`; `tools/dtc_flow_test.cpp` runs the real `obd_ble.h` against a simulated adapter and car, `tools/fakes_obd`) |
 | `warmup.h` | The Warm-up page's drive so far (time, miles, when the oil will be warm, all warm) and the move to the page on a cold start and back (tested by `tools/warmup_test.cpp`; see *Warm-up*) |
 | `frame_pipe.h` | Double-buffered frames: draws the next frame while the last one is sent, and sends only the changed rectangles (checked against a simulated panel by `tools/preview/pipe_test.cpp`) |
@@ -424,7 +425,7 @@ The pod reads both once a second (header 7E1 for that one request, then back to 
 
 **Parking brake (752).** `222B78` on the electronic parking brake (answers on 7BC) is 0x33 released and 0x22 applied. The pod reads it every 3 s; launch detection ignores high, steady revs at a standstill while it's applied (revving parked isn't a launch), and the OBD tab shows it.
 
-**Other modules.** The engine and gearbox answer on 7E8 / 7E9, which the adapter listens to by default. The other modules on this car (UDS, the VW way) answer on their address + 0x6A: gateway 710 / 77A, ABS 713 / 77D, instrument cluster 714 / 77E and so on. For those the pod sets `ATCRA` (listen address) and `ATFCSH` / `ATFCSD300000` / `ATFCSM1` (flow control for long answers) and puts them back afterwards (`ATCRA` with no address, `ATFCSM0`). **Find modules** on the OBD tab sends a tester-present (`3E00`, harmless) to 700–795 and 7E0–7E7 (about a minute), lists what answers, and asks each its name (`22F197`, else `22F187`). Any listed address can go in the console prefix or the finder's Ask box. Modules still on VW's older TP2.0 protocol don't answer an ELM327 and won't be listed.
+**Other modules.** The engine and gearbox answer on 7E8 / 7E9, which the adapter listens to by default. The other modules on this car (UDS, the VW way) answer on their address + 0x6A: gateway 710 / 77A, ABS 713 / 77D, instrument cluster 714 / 77E and so on. For those the pod sets `ATCRA` (listen address) and `ATFCSH` / `ATFCSD300000` / `ATFCSM1` (flow control for long answers) and puts them back afterwards (`ATCRA` with no address, `ATFCSM0`). **Find modules** on the OBD tab sends a tester-present (`3E00`, harmless) to 700–795 and 7E0–7E7 (about a minute), lists what answers, and asks each its name (`22F197`, else `22F187`). Any listed address can go in the console prefix or the finder's Ask box. Modules still on VW's older TP2.0 protocol don't answer that and won't be listed (see *Damper test*).
 
 Values that looked like candidates but weren't: `2211BF` / `2210B4` (counted up between readings; 10B4 looks like the gearbox's driving-style rating), `22126A` (a sensor).
 
@@ -516,6 +517,17 @@ The pod loses power with the ignition, so it never sees a drive finish. Instead,
 - The footer has the Wi-Fi network name and the firmware version.
 
 The web page's OBD tab has the same codes, read and clear (`/api/dtc`), and says when the pod has released the adapter.
+
+### Damper test
+
+**OBD tab, Damper test.** Finds out whether this adapter can read the adaptive damper module (J250, 8R0907364C) well enough for a damper page. The module speaks VW TP2.0 / KWP2000, not UDS; the protocol and the data below were worked out on the car with a CANable (2026-12). **Not yet tried on the car through the Veepeak.** It only reads.
+
+- **What it does.** Puts the adapter in raw CAN mode (`ATPBC001`, `ATSPB`, `ATCAF0`, `ATCFC0`, `ATAT0`, `ATST19`), opens a channel to module 0C (200 / 20C, then the ID it's given / 300), starts a KWP session (`10 89`) and reads measuring blocks with service 21: 10 (four valve currents, A) every other time, 3 (four ride heights, %) and 20 (mode: 1 Comfort, 2 Auto, 3 Dynamic) every fourth, 63 (two temperatures) now and then. Which value is which corner isn't known yet.
+- **Two halves of 2 minutes**: the dampers alone, then with the engine asked in between (RPM + speed, coolant, oil, as hand-written single frames to 7E0, about every 0.7 s), to see whether a damper page could keep the main warnings awake.
+- **The critical part is the acknowledge**: each answer has to be acknowledged within the time agreed when the channel opens (0.1 s at first). The adapter is told how many frames to expect, so it returns on the last one. After two dropouts, or five frames sent again, the pod asks for 0.2 s, then 0.5 s. A lost channel is opened again and counted; four failed tries in a row end the test.
+- **Warnings.** Normal polling is paused, so the ones that need OBD are off (the pod says DAMPER TEST: NO WARNINGS on every page); the boost warning stays. It can only be started parked. Over 5 psi ends it. The drive's log keeps recording.
+- **Results** on the card: readings a second for each half, dropouts, how long answers and acknowledges take, the latest values, and every reading as a CSV (`/damper.csv`). Afterwards the adapter is reset (`ATZ`) and normal polling starts again.
+- In the simulation, with the 45 ms round trip the drive logs suggest, it manages about 4 readings a second alone and 3 with the engine in between.
 
 ### Performance timers
 
@@ -693,6 +705,10 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.3.3 (2026-12-21)
+
+- **Damper test** on the web page's OBD tab: can this adapter read the adaptive dampers, how fast, and how often does it drop out. See *Damper test*. Checked against a simulated module only.
 
 ### 1.3.2 (2026-12-21)
 

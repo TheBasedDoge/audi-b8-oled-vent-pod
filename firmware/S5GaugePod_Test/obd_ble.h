@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #include "obd_parse.h"
 #include "scan_logic.h"       // the identifier finder
+#include "tp20.h"             // the damper module's protocol (damper test)
 #include <esp_heap_caps.h>
 #ifndef OBD_MIN_RSSI
 #define OBD_MIN_RSSI -80
@@ -815,7 +816,7 @@ static bool runMode01(const char *cmd, uint32_t timeout = 1000, bool suffixOk = 
 // Other modules on this car (UDS, the VW way) answer on their address + 0x6A: the gateway asks on
 // 710 and answers on 77A, ABS 713 / 77D, the instrument cluster 714 / 77E. For those the adapter
 // has to be told where to listen (ATCRA) and where to send the "go on" frame of a long answer
-// (ATFCSH). Modules that still use VW's older TP2.0 protocol can't be reached through an ELM327.
+// (ATFCSH). Modules on VW's older TP2.0 protocol don't answer any of this: see the damper test.
 static bool isStd(uint16_t h) { return h >= 0x7E0 && h <= 0x7E7; }
 static uint16_t replyAddr(uint16_t h) { return isStd(h) ? h + 8 : h + 0x6A; }
 static void setTarget(uint16_t h, bool longReplies = true) {
@@ -1267,6 +1268,224 @@ static bool scanService() {
   return true;
 }
 
+// ---------------------------------------------------------------- damper test
+// Can this adapter read the adaptive damper module (J250)? It only speaks VW's older TP2.0 (tp20.h),
+// where every answer has to be acknowledged within a set time, over Bluetooth here. The OBD tab's
+// button runs this for up to 4 minutes and reports how fast it goes and how often it drops out.
+// Reading only (measuring blocks 3, 10, 20 and 63): nothing is coded, adapted or cleared.
+//
+// While it runs the adapter is in raw CAN mode and normal polling stops, so the warnings that need OBD
+// are asleep (the boost warning isn't: it's from the sender). In the second half it also asks the
+// engine for RPM + speed, coolant and oil in between, to see whether a damper page could keep those
+// going. More than DAMP_MAX_PSI of boost ends the test, so they're awake again for a pull.
+static const uint32_t DAMP_HALF_MS = 120000;
+static const float    DAMP_MAX_PSI = 5;
+static const int      DAMP_ROWS = 4000;
+struct DampRow { uint32_t ms; uint8_t block, have; float v[4]; };   // every reading, for the CSV (PSRAM)
+struct DampPart { uint32_t ms = 0, tries = 0, reads = 0, engTries = 0, engOk = 0, ansSum = 0, ansMax = 0, allSum = 0, gapMax = 0; };
+struct Damp {
+  DampPart part[2];                                   // [0] dampers alone, [1] with the engine in between
+  uint32_t opens = 0, drops = 0, resends = 0, late = 0;   // channels opened, lost; frames sent again; answers cut short
+  uint8_t  t1 = 0, st = 0;                            // timing in use: our acknowledge time (TP2.0 byte), the adapter's wait (x 4 ms)
+  uint16_t tx = 0;                                    // the ID the module listens on
+  float    v[4][4] = {}; uint8_t have[4] = {};        // latest of block 10, 3, 20, 63
+  uint32_t at[4] = {};
+  float    lo = 0, hi = 0;                            // lowest / highest valve current seen (not counting 0)
+};
+static const uint8_t DAMP_BLOCK[4] = {10, 3, 20, 63};
+static Damp damp;
+static DampRow *dampRow = nullptr;
+static volatile int dampRows = 0;
+static volatile bool dampOn = false, dampStop = false;
+static volatile uint8_t dampReq = 0;                  // 1 = start
+static volatile uint32_t dampStart = 0, dampEnd = 0;
+static char dampMsg[96] = "";
+static portMUX_TYPE dampMux = portMUX_INITIALIZER_UNLOCKED;
+
+struct DampLink {
+  uint8_t txSeq = 0, rxSeq = 0;
+  bool up = false;
+  char r[200];
+  bool cmd(const char *c, uint32_t to = 1500) { return request(c, r, sizeof(r), to); }
+  bool at(const char *c) { return cmd(c) && !strchr(r, '?'); }
+
+  // open a channel to module 0C, agree the timing, start a session. False with why.
+  bool open(uint8_t t1, const char *&why) {
+    char c[32];
+    up = false; txSeq = rxSeq = 0;
+    why = "the adapter stopped answering";
+    if (!at("ATSH200") || !at("ATCRA20C")) return false;
+    // the "1" makes the adapter come back after one answer: the module repeats it until it's answered
+    if (!cmd("0CC000100003011")) return false;
+    uint8_t code; uint16_t tx = tp20::parseOpen(r, 0x300, code);
+    if (!tx) { why = code ? "the damper module refused a channel" : "the damper module didn't answer"; return false; }
+    snprintf(c, sizeof(c), "ATSH%03X", tx);
+    why = "the adapter stopped answering";
+    if (!at("ATCRA300") || !at(c)) return false;
+    snprintf(c, sizeof(c), "A00F%02XFF32FF1", t1);
+    if (!cmd(c)) return false;
+    if (!tp20::hasParams(r)) { why = "the damper module didn't answer in time after opening"; return false; }
+    damp.tx = tx; damp.t1 = t1; up = true;
+    const uint8_t ses[2] = {0x10, 0x89};
+    tp20::Rx m; uint32_t ans;
+    if (!ask(ses, 2, 2, m, ans)) { why = "the channel opened, but the session didn't start"; return false; }
+    if (m.data()[0] != 0x50) { why = "the damper module refused the session"; return false; }
+    return true;
+  }
+  // our acknowledge; left = how many frames should still come (0 = none: the adapter then listens out its
+  // wait, which is also when a repeated frame or an "are you there" shows up)
+  void ack(tp20::Rx &m, int left) {
+    char c[8]; if (left > 0) snprintf(c, sizeof(c), "B%X%X", m.seq & 15, left & 15); else snprintf(c, sizeof(c), "B%X", m.seq & 15);
+    m.needAck = false;
+    cmd(c); m.feed(r);
+  }
+  // send one request (up to 5 bytes: one frame) and take the whole answer, acknowledged.
+  // frames = how many lines come back at once (their acknowledge and the data), so the adapter returns
+  // on the last one instead of waiting: the time left for our acknowledge starts there.
+  bool ask(const uint8_t *d, int n, int frames, tp20::Rx &m, uint32_t &ansMs) {
+    char c[32]; int o = snprintf(c, sizeof(c), "1%X%04X", txSeq, n);
+    for (int i = 0; i < n; i++) o += snprintf(c + o, sizeof(c) - o, "%02X", d[i]);
+    snprintf(c + o, sizeof(c) - o, "%X", frames);
+    m = tp20::Rx(); m.seq = rxSeq;
+    uint32_t t0 = millis();
+    if (!cmd(c)) { up = false; return false; }
+    ansMs = millis() - t0;
+    m.feed(r);
+    bool nudged = false;
+    auto left = [&] { int k = frames - 1 - m.frames; return k < 1 ? 1 : k; };
+    for (int go = 0; go < 6 && !m.closed && !m.gap; go++) {
+      if (m.test) { m.test = false; cmd("A10F8AFF4AFF"); m.feed(r); continue; }
+      if (m.needAck) { ack(m, m.done ? 0 : left()); if (m.resend) { damp.resends++; m.resend = false; } continue; }
+      if (m.whole()) {
+        if (m.len() >= 3 && m.data()[0] == 0x7F && m.data()[2] == 0x78) {   // "wait": the real answer follows
+          uint8_t s = m.seq; m = tp20::Rx(); m.seq = s; ack(m, left()); continue;
+        }
+        rxSeq = m.seq; txSeq = (uint8_t)((txSeq + 1) & 15); return true;
+      }
+      if (!nudged) { nudged = true; damp.late++; ack(m, left()); continue; }   // it stopped part way: ask for the rest once
+      break;
+    }
+    up = false;
+    return false;
+  }
+};
+
+// The engine, from inside raw CAN mode: single frames written out by hand (length, request, padding)
+static bool dampEngine(DampLink &k, int turn) {
+  static const char *q[3] = {"03010C0D000000001", "02010500000000001", "032220A1000000001"};   // RPM + speed, coolant, oil
+  if (!k.at("ATSH7E0") || !k.at("ATCRA7E8") || !k.cmd(q[turn])) return false;
+  const char *p = k.r; uint8_t b[8]; int n; bool ok = false;
+  while (tp20::nextFrame(p, b, n)) {
+    if (b[0] < 2 || b[0] > 7 || n < b[0] + 1) continue;      // a whole answer in one frame
+    if (turn == 2) { if (b[1] == 0x62 && b[0] >= 4) ok |= store22((uint16_t)(b[2] << 8 | b[3]), b[4]); continue; }
+    char h[20]; for (int i = 0; i < b[0]; i++) snprintf(h + 2 * i, 3, "%02X", b[1 + i]);
+    obdp::PidVal v[3]; int m = obdp::parseMode01(h, v, 3);
+    for (int i = 0; i < m; i++) store(v[i]);
+    ok |= m > 0;
+    if (turn == 0 && m == 2 && onRpmSpeed) onRpmSpeed(val[F_RPM], val[F_KMH]);
+  }
+  char c[12]; snprintf(c, sizeof(c), "ATSH%03X", damp.tx);
+  return k.at("ATCRA300") && k.at(c) && ok;
+}
+
+static void dampSay(const char *m) { portENTER_CRITICAL(&dampMux); strlcpy(dampMsg, m, sizeof(dampMsg)); portEXIT_CRITICAL(&dampMux); logf(true, "damper test: %s", m); }
+
+// Returns with the adapter reset to normal (false: it has to be connected again).
+static bool runDamperTest() {
+  portENTER_CRITICAL(&dampMux); damp = Damp(); dampRows = 0; dampMsg[0] = 0; portEXIT_CRITICAL(&dampMux);
+  if (!dampRow) dampRow = (DampRow *)heap_caps_malloc(sizeof(DampRow) * DAMP_ROWS, MALLOC_CAP_SPIRAM);
+  dampStop = false; dampStart = millis(); dampOn = true;
+  if (curTarget) restoreTarget();
+  bool v = verbose; verbose = true;
+  static DampLink k; k = DampLink();
+  const char *why = nullptr, *end = nullptr;
+  char done[96];
+  // raw CAN, 500 kbit/s, 11-bit, message lengths as sent, no formatting. ATCFC0: the last frame of an
+  // answer starts with 1, like the first of a long standard message, and the adapter would send its own
+  // "go on" to that.
+  static const char *setup[] = {"ATPBC001", "ATSPB", "ATCAF0", "ATCFC0", "ATAT0"};
+  for (const char *c : setup) if (!end && !k.at(c)) { snprintf(done, sizeof(done), "this adapter doesn't take %s, so it can't do this", c); end = done; }
+  damp.st = 0x19;                                       // 0.1 s: long enough for this module, short enough for its time limit
+  if (!end && !k.at("ATST19")) end = "the adapter stopped answering";
+  static const uint8_t T1[3] = {0x8A, 0x94, 0xC5};      // how long the module waits for our acknowledge: 0.1, 0.2, 0.5 s
+  int t1 = 0, openFails = 0, step = 0, engTurn = 0, engN = 0, said = 0;
+  int frames[4] = {5, 5, 5, 5};                         // lines in each block's answer: its acknowledge + 4 data frames, then as seen
+  uint32_t resent0 = 0;
+  uint32_t engAt = 0, lastRead = 0;
+  while (!end) {
+    uint32_t el = millis() - dampStart;
+    if (letGo()) { end = "stopped: the adapter was released"; break; }
+    if (linkLost || !client->isConnected()) { end = "the adapter disconnected"; break; }
+    if (dampStop) { end = "stopped"; break; }
+    if (senderPsi > DAMP_MAX_PSI) { end = "stopped on boost, so the warnings are back"; break; }
+    if (el >= 2 * DAMP_HALF_MS) { end = "finished"; break; }
+    if (!k.up) {
+      verbose = openFails < 2;
+      if (!k.open(T1[t1], why)) {
+        k.up = false;
+        k.cmd("A8");                                     // close what may be half open, and give it a moment
+        vTaskDelay(pdMS_TO_TICKS(400));
+        if (++openFails >= 4) { end = why; break; }
+        if (openFails >= 2 && t1 < 2) t1++;
+        continue;
+      }
+      openFails = 0; damp.opens++; verbose = false;
+      if (damp.opens == 1) logf(true, "damper test: channel open, the module listens on %03X", damp.tx);
+    }
+    DampPart &p = damp.part[el >= DAMP_HALF_MS];
+    // mostly the valve currents; heights and mode every fourth, temperatures now and then
+    int which = step % 32 == 31 ? 3 : (step % 4 == 1 ? 1 : step % 4 == 3 ? 2 : 0); step++;
+    const uint8_t q[2] = {0x21, DAMP_BLOCK[which]};
+    tp20::Rx m; uint32_t ans = 0, t0 = millis();
+    if (lastRead) { uint32_t g = t0 - lastRead; if (g > p.gapMax) p.gapMax = g; }
+    p.tries++;
+    uint32_t lateBefore = damp.late;
+    bool ok = k.ask(q, 2, frames[which], m, ans);
+    if (ok) frames[which] = 1 + m.frames;
+    // it keeps sending frames again: our acknowledge arrives too late for the agreed time. A new channel
+    // with more of it (not a dropout).
+    if (ok && t1 < 2 && damp.resends - resent0 >= 5) {
+      t1++; resent0 = damp.resends; k.cmd("A8"); k.up = false;
+      logf(true, "damper test: frames sent again, allowing %d ms from here on", t1 == 1 ? 200 : 500);
+    }
+    if (damp.late > lateBefore && damp.st == 0x19) { damp.st = 0x32; k.at("ATST32"); }   // answers cut short: wait longer from here on
+    float val4[4]; bool have[4]; int got = ok ? tp20::parseBlock(m.data(), m.len(), q[1], val4, have) : -1;
+    uint32_t now = millis();
+    if (got > 0) {
+      p.reads++; p.ansSum += ans; p.allSum += now - t0; if (ans > p.ansMax) p.ansMax = ans; lastRead = now;
+      uint8_t hv = 0; for (int i = 0; i < 4; i++) if (have[i]) hv |= (uint8_t)(1 << i);
+      portENTER_CRITICAL(&dampMux);
+      memcpy(damp.v[which], val4, sizeof(val4)); damp.have[which] = hv; damp.at[which] = now;
+      if (which == 0) for (int i = 0; i < 4; i++) if (have[i] && val4[i] > 0) {
+        if (damp.lo == 0 || val4[i] < damp.lo) damp.lo = val4[i];
+        if (val4[i] > damp.hi) damp.hi = val4[i];
+      }
+      portEXIT_CRITICAL(&dampMux);
+      if (dampRow && dampRows < DAMP_ROWS) { DampRow &w = dampRow[dampRows]; w.ms = now - dampStart; w.block = q[1]; w.have = hv; memcpy(w.v, val4, sizeof(val4)); dampRows = dampRows + 1; }
+    } else if (!ok && !linkLost && !letGo()) {
+      damp.drops++;
+      if (said++ < 5) { for (char *c = k.r; *c; c++) if (*c == '\r' || *c == '\n') *c = '|'; logf(true, "damper test: channel lost (%s): %s", m.closed ? "closed by the module" : m.gap ? "a frame missing" : "no whole answer", k.r); }
+      if (damp.drops >= 2 && t1 < 2) t1++;               // more time for our acknowledge from here on
+    }
+    p.ms += now - t0;
+    if (k.up && el >= DAMP_HALF_MS && now - engAt >= 700) {
+      engAt = now; p.engTries++;
+      if (dampEngine(k, engTurn)) p.engOk++; else if (!linkLost && !letGo()) { char c[12]; k.at("ATCRA300"); snprintf(c, sizeof(c), "ATSH%03X", damp.tx); k.at(c); }
+      engN++; engTurn = engN % 4 == 1 ? 1 : engN % 4 == 3 ? 2 : 0;   // RPM + speed every other time
+      p.ms += millis() - now;
+    }
+  }
+  if (k.up) k.cmd("A8");                                 // close the channel
+  dampEnd = millis();
+  dampSay(end);
+  verbose = v;
+  // back to normal: a full adapter reset clears every setting above; the car is then found again as at start-up
+  bool back = !linkLost && !letGo() && initElm();
+  if (!back && client->isConnected() && !letGo()) client->disconnect();
+  dampOn = false;
+  return back;
+}
+
 // For the OBD tab: 0 = polled, 1 = dropped (the car kept refusing it), 2 = not used on this car
 static int pollState(const Slow &s) {
   if (s.kind == 0 && !obdp::supported(supportedMask, s.pid)) return 2;
@@ -1289,6 +1508,7 @@ static void pollLoop() {
     serviceConsole();
     if (selfReq) { selfReq = false; runSelfTests(); }
     serviceDtcs();
+    if (dampReq) { dampReq = 0; if (scanMode == SC_IDLE) { runDamperTest(); return; } }   // (the task finds the car again)
     if (scanService()) { fails = 0; continue; }     // the identifier finder has the adapter
     // fast group: RPM and road speed together every cycle (about 11 a second, and from the same
     // moment, which the gear needs). The throttle plate is in the slow list: on the 3.0T it
@@ -1462,6 +1682,7 @@ static void task(void *) {
       for (int i = 0; i < 20 && client->isConnected() && !letGo(); i++) {
         serviceConsole();
         if (dtcReq) { dtcReq = 0; dtcSet(D_FAIL, "the car isn't answering"); }
+        dampReq = 0;
         vTaskDelay(pdMS_TO_TICKS(100));
       }
       continue;

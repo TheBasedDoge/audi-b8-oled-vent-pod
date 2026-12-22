@@ -380,6 +380,7 @@ static void hObdCmd() {
   String c = server.arg("c");
   c.toUpperCase();
   if (c.length() < 2 || c.length() > 40) { sendJson("{\"ok\":false,\"error\":\"2 to 40 characters.\"}"); return; }
+  if (obd::dampOn) { sendJson("{\"ok\":false,\"error\":\"The damper test is running: stop it first.\"}"); return; }
   if (obd::consolePending) { sendJson("{\"ok\":false,\"error\":\"The adapter is still busy with the last command.\"}"); return; }
   if (const char *why = obd::consoleCheck(c.c_str())) { sendJson(String("{\"ok\":false,\"error\":\"") + why + "\"}"); return; }
   strlcpy(obd::consoleCmd, c.c_str(), sizeof(obd::consoleCmd));
@@ -523,6 +524,7 @@ static void hScanPost() {
     const char *notParked = guard::parkedError(guard::parked(fresh(F_KMH, 3000), val[F_KMH], state == S_RUN), "Scan");
     if (notParked) { sendJson(String("{\"ok\":false,\"error\":\"") + notParked + " A scan pauses every reading and warning.\"}"); return; }
   }
+  if (dampOn && (d == "discover" || d == "snap" || d == "modules")) { sendJson("{\"ok\":false,\"error\":\"The damper test is running: stop it first.\"}"); return; }
   if (state != S_RUN && (d == "discover" || d == "snap" || d == "modules")) { sendJson("{\"ok\":false,\"error\":\"the car isn't answering (ignition on, OBD connected?)\"}"); return; }
   strlcpy(scanReqLabel, server.arg("label").c_str(), sizeof(scanReqLabel));
   if (d == "discover") {
@@ -590,6 +592,7 @@ static void hSelfGet() {
 }
 static void hSelfPost() {
   if (obd::state != obd::S_RUN) { sendJson("{\"ok\":false,\"error\":\"the car isn't answering (ignition on, OBD connected?)\"}"); return; }
+  if (obd::dampOn) { sendJson("{\"ok\":false,\"error\":\"The damper test is running: stop it first.\"}"); return; }
   obd::selfReq = true;
   sendJson("{\"ok\":true}");
 }
@@ -626,12 +629,73 @@ static void hDtcPost() {
   if (obd::released) { sendJson("{\"ok\":false,\"error\":\"OBD is released on the pod (Settings, OBD) for a phone app.\"}"); return; }
   if (obd::state != obd::S_RUN) { sendJson("{\"ok\":false,\"error\":\"The car isn't answering (ignition on, OBD connected?)\"}"); return; }
   if (obd::dtcBusy(obd::dtcState)) { sendJson("{\"ok\":false,\"error\":\"Busy: wait a moment.\"}"); return; }
+  if (obd::dampOn) { sendJson("{\"ok\":false,\"error\":\"The damper test is running: stop it first.\"}"); return; }
   if (d == "clear") {
     guard::Parked pk = guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], true);
     if (pk != guard::PARKED_OK) { sendJson(pk == guard::PARKED_MOVING ? "{\"ok\":false,\"error\":\"Only with the car stopped.\"}" : "{\"ok\":false,\"error\":\"No speed reading from the car just now. Try again in a few seconds.\"}"); return; }
     obd::dtcSet(obd::D_CLEARING, "clearing"); dtcAskAt = millis(); obd::dtcReq = 2;
   } else { obd::dtcSet(obd::D_READING, "reading"); dtcAskAt = millis(); obd::dtcReq = 1; }
   sendJson("{\"ok\":true}");
+}
+// The damper test (OBD tab): POST do=start / stop, GET = how it's going, /damper.csv = every reading
+static void hDampGet() {
+  static obd::Damp c; char msg[96];
+  portENTER_CRITICAL(&obd::dampMux); memcpy((void *)&c, (const void *)&obd::damp, sizeof(c)); strlcpy(msg, obd::dampMsg, sizeof(msg)); portEXIT_CRITICAL(&obd::dampMux);
+  bool on = obd::dampOn || obd::dampReq;
+  uint32_t now = millis();
+  String s; s.reserve(1400);
+  s = "{\"on\":"; s += on ? "true" : "false";
+  s += ",\"secs\":"; s += obd::dampOn ? (now - obd::dampStart) / 1000 : 0;
+  s += ",\"half\":"; s += obd::DAMP_HALF_MS / 1000;
+  s += ",\"msg\":\""; s += jesc(msg); s += "\"";
+  s += ",\"opens\":" + String(c.opens) + ",\"drops\":" + String(c.drops) + ",\"resends\":" + String(c.resends) + ",\"late\":" + String(c.late);
+  s += ",\"t1\":"; s += c.t1 == 0x8A ? 100 : c.t1 == 0x94 ? 200 : c.t1 == 0xC5 ? 500 : 0;
+  s += ",\"parts\":[";
+  for (int i = 0; i < 2; i++) {
+    const obd::DampPart &p = c.part[i];
+    if (i) s += ",";
+    s += "{\"ms\":" + String(p.ms) + ",\"tries\":" + String(p.tries) + ",\"reads\":" + String(p.reads) + ",\"ans\":" + String(p.reads ? p.ansSum / p.reads : 0);
+    s += ",\"ansMax\":" + String(p.ansMax) + ",\"all\":" + String(p.reads ? p.allSum / p.reads : 0) + ",\"gap\":" + String(p.gapMax) + ",\"engTries\":" + String(p.engTries) + ",\"engOk\":" + String(p.engOk) + "}";
+  }
+  s += "],\"v\":[";
+  for (int b = 0; b < 4; b++) {
+    if (b) s += ",";
+    s += "{\"block\":" + String(obd::DAMP_BLOCK[b]) + ",\"age\":" + (c.at[b] ? String((now - c.at[b]) / 1000) : String("null")) + ",\"v\":[";
+    for (int i = 0; i < 4; i++) { if (i) s += ","; s += (c.have[b] >> i & 1) ? jnum(c.v[b][i], 3) : String("null"); }
+    s += "]}";
+  }
+  s += "],\"lo\":" + jnum(c.lo, 3) + ",\"hi\":" + jnum(c.hi, 3) + ",\"rows\":" + String((int)obd::dampRows) + "}";
+  sendJson(s);
+}
+static void hDampPost() {
+  if (server.arg("do") == "stop") { obd::dampStop = true; obd::dampReq = 0; sendJson("{\"ok\":true}"); return; }
+  const char *why = nullptr;
+  if (obd::released) why = "OBD is released on the pod (Settings, OBD) for a phone app.";
+  else if (obd::state != obd::S_RUN) why = "The car isn't answering (ignition on, OBD connected?)";
+  else if (obd::dampOn || obd::dampReq) why = "It's already running.";
+  else if (obd::scanMode != obd::SC_IDLE || obd::dtcBusy(obd::dtcState)) why = "The adapter is busy with a scan or the trouble codes. Try again when that's done.";
+  else why = guard::parkedError(guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], true), "Start it");
+  if (why) { sendJson(String("{\"ok\":false,\"error\":\"") + why + "\"}"); return; }
+  obd::dampReq = 1;
+  sendJson("{\"ok\":true}");
+}
+static void hDampCsv() {
+  if (!obd::dampRow || !obd::dampRows) { server.send(404, "text/plain", "no damper readings yet"); return; }
+  if (obd::dampOn) { server.send(409, "text/plain", "still running: stop the test first"); return; }
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Content-Disposition", "attachment; filename=\"damper_test.csv\"");
+  server.send(200, "text/csv", "");
+  String out = "ms,block,v1,v2,v3,v4\n";
+  const int n = obd::dampRows;
+  for (int i = 0; i < n; i++) {
+    const obd::DampRow &w = obd::dampRow[i];
+    out += String(w.ms) + "," + String(w.block);
+    for (int k = 0; k < 4; k++) { out += ","; if (w.have >> k & 1) out += jnum(w.v[k], 3); }
+    out += "\n";
+    if (out.length() > 1400) { server.sendContent(out); out = ""; }
+  }
+  if (out.length()) server.sendContent(out);
+  server.sendContent("");
 }
 static void hCatsBin() {
   File f = FFat.open("/cats.bin", "r");
@@ -824,6 +888,9 @@ static void begin() {
   server.on("/api/dtc", HTTP_GET, hDtcGet);
   server.on("/api/dtc", HTTP_POST, hDtcPost);
   server.on("/api/svc", HTTP_POST, hSvcPost);
+  server.on("/api/damper", HTTP_GET, hDampGet);
+  server.on("/api/damper", HTTP_POST, hDampPost);
+  server.on("/damper.csv", HTTP_GET, hDampCsv);
   const char *hdrs[] = {"X-Size"};
   server.collectHeaders(hdrs, 1);
   server.onNotFound([] { server.send(404, "text/plain", "Not here. Open http://192.168.4.1/"); });
