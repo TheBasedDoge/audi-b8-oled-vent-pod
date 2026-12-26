@@ -414,11 +414,16 @@ struct Watch {
       lastGear = in.gear; gearMaxPsi = -99; gearMaxRpm = 0; gearMaxTgt = NOV; slipSince = -1;
     }
     // usual-boost bins and the slip check: full pedal, 2nd gear and up
+    // The ECU's request is read every 0.45 s, so for the first moments of a pull it's the one from before it
+    // (log_0151: 12 psi made with "1" asked for, then 17): it only counts once read since the foot went down
+    float tgt = has(in.tgtAt) && in.tgtAt <= pullT0 + 0.05f ? NOV : in.tgtPsi;
     bool full = pedalKnown ? in.pedal >= 85 : (has(in.thr) && in.thr >= 80);
     if (full && in.gear >= 2 && has(in.psi) && has(in.rpm) && in.rpm >= 2500 && in.rpm < 7500 && in.psi > 0) {
       int bi = (int)((in.rpm - 2500) / 500);
-      if (!has(binMax[bi]) || in.psi > binMax[bi]) { binMax[bi] = in.psi; binTgt[bi] = in.tgtPsi; }
-      if (in.psi > gearMaxPsi) { gearMaxPsi = in.psi; gearMaxRpm = in.rpm; gearMaxTgt = in.tgtPsi; }
+      if (!has(binMax[bi]) || in.psi > binMax[bi]) { binMax[bi] = in.psi; binTgt[bi] = tgt; }
+      else if (!has(binTgt[bi])) binTgt[bi] = tgt;      // (read later in the same band)
+      if (in.psi > gearMaxPsi) { gearMaxPsi = in.psi; gearMaxRpm = in.rpm; gearMaxTgt = tgt; }
+      else if (!has(gearMaxTgt) && in.psi > gearMaxPsi - 0.5f) gearMaxTgt = tgt;
       bool falling = in.psi < gearMaxPsi - 1.5f && in.rpm > gearMaxRpm + 400;
       if (falling) {
         if (slipSince < 0) slipSince = in.t;
@@ -443,12 +448,17 @@ struct Watch {
     if (p.durS < 1.5f || !has(p.peakPsi) || p.peakPsi < 5) return;      // a blip, not a pull
     // against the usual boost: median of the bins that have history
     float dev[NB]; int nd = 0, used = 0, less = 0;
+    auto asksLess = [&](int i) { return curve.n[i] >= 1 && has(binTgt[i]) && binTgt[i] < curve.psi[i] - 0.5f && binMax[i] < curve.psi[i]; };
+    bool anyLess = false;
+    for (int i = 0; i < NB; i++) if (has(binMax[i]) && asksLess(i)) anyLess = true;
     for (int i = 0; i < NB; i++) {
       if (!has(binMax[i])) continue;
+      // a pull with a reduced request, and this band has no request read: can't tell, so it doesn't count
+      if (anyLess && !has(binTgt[i])) { binMax[i] = NOV; continue; }
       used++;
       // a band where the ECU asked for less than the usual boost: against what it asked for. Got it =
       // nothing to compare there (and nothing to learn: it isn't what the car can do)
-      if (curve.n[i] >= 1 && has(binTgt[i]) && binTgt[i] < curve.psi[i] - 0.5f && binMax[i] < curve.psi[i]) {
+      if (asksLess(i)) {
         if (binMax[i] >= binTgt[i] - TGT_MET) less++;
         else if (curve.n[i] >= 3) dev[nd++] = binMax[i] - binTgt[i];
         binMax[i] = NOV; used--; continue;

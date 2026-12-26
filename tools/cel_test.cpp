@@ -14,6 +14,8 @@ int main() {
   expect(cel::add(b, rec({0x310B})) == 1 && b.n == 1, "a first code: kept");
   expect(cel::add(b, rec({0x310B})) == 0 && b.n == 1, "the same code at the next key-on: not again");
   expect(cel::add(b, rec({0x310B}, 0x310B)) == 2 && b.r[0].ffCode == 0x310B, "...but its freeze frame is added if it was missing");
+  { cel::Rec r = rec({0x310B}, 0x310B); r.ffHave = 0x0F; r.now[0] = 1; expect(cel::add(b, r) == 2 && b.r[0].ffHave == 0x0F && b.r[0].now[0] == cel::NONE, "...and the rest of one that was cut short (the pod's own readings stay)");
+    r.ffHave = 0x03; expect(cel::add(b, r) == 0 && b.r[0].ffHave == 0x0F, "a shorter one doesn't replace it"); }
   expect(cel::add(b, rec({0x0302, 0x310B}, 0x0302)) == 1 && b.n == 2 && b.r[0].n == 2, "a second code joins: a new entry, newest first");
   expect(cel::add(b, rec({0x310B})) == 0, "one of the two goes: nothing new");
   { cel::Rec r = rec({0x310B, 0x0302}); r.kind[r.n] = 1; r.code[r.n++] = 0x0171; expect(cel::add(b, r) == 0, "a pending code alongside, other order: nothing new"); }

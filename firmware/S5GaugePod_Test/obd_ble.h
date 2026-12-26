@@ -1123,9 +1123,9 @@ static bool captureCel() {
   // the freeze frame: which code it's for, which readings the ECU has, then those one by one
   setTarget(0x7E0);
   dtcTiming("32");
-  char r[80], c[12]; uint32_t v = 0; int dead = 0, have = 0;
+  char r[80], c[12]; uint32_t v = 0; int dead = 0, have = 0; bool cut = false;
   auto ask = [&](uint8_t pid, int len) {
-    if (dead >= 2 || senderPsi > 1.5f) return false;  // the adapter has gone quiet, or you're on it: keep what there is
+    if (dead >= 2 || senderPsi > 1.5f) { cut = true; return false; }   // the adapter has gone quiet, or you're on it: keep what there is, the rest later
     snprintf(c, sizeof(c), "02%02X00", pid);
     if (!request(c, r, sizeof(r), 1500)) { dead++; return false; }
     dead = 0;
@@ -1141,9 +1141,9 @@ static bool captureCel() {
   restoreTarget();
   pollTiming();
   char t[8] = "none"; if (x.ffCode) dtcn::text(x.ffCode, t);
-  logf(true, "check engine: %d code%s, freeze frame %s, %d readings", n, n == 1 ? "" : "s", t, have);
+  logf(true, "check engine: %d code%s, freeze frame %s, %d readings%s", n, n == 1 ? "" : "s", t, have, cut ? " (cut short: the rest later)" : "");
   portENTER_CRITICAL(&dtcMux); celOut = x; celReady = true; portEXIT_CRITICAL(&dtcMux);
-  celKey = key; celTries = 0;
+  if (!cut) { celKey = key; celTries = 0; }            // cut short: another go in 30 s, and the history takes the fuller one
   return true;
 }
 static void serviceDtcs() {

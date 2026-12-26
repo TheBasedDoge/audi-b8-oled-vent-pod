@@ -151,6 +151,18 @@ int main() {
   reset(); car.eng.stored = {0x310B}; drive(30000); expect(celReady && (celOut.flags & cel::F_FIRST), "already stored at the first look: says so");
   reset(); car.eng.stored = {0x310B}; senderPsi = 8; drive(40000); expect(!celReady && countFreeze() == 0, "on boost: waits");
   senderPsi = -9; drive(25000); expect(celReady, "...and is done after the pull");
+  reset(); car.eng.stored = {0x310B}; { int ff = 0; cel::Rec first; bool got1 = false;
+    fakeAdapter = nullptr; uint32_t t0 = fakeMs;
+    for (Slow &s : slowList) { s.misses = 0; s.last = 0; }
+    fakeAdapter = [&](const std::string &c) { valAt[F_LPFP] = fakeMs;
+      if (fakeMs - t0 > 70000) { released = true; return std::string(""); }
+      if (c.substr(0, 2) == "02" && c.size() == 6 && ++ff == 6) senderPsi = 9;      // the foot goes down in the middle of it
+      if (celReady && !got1) { first = celOut; got1 = true; celReady = false; }
+      if (got1 && senderPsi > 0 && fakeMs - t0 > 15000) senderPsi = -9;
+      return adapter(c); };
+    pollLoop(); released = false;
+    expect(got1 && first.ffCode == 0x310B && __builtin_popcount(first.ffHave) < 6, "floored in the middle of it: stops, keeps what it has");
+    expect(celReady && __builtin_popcount(celOut.ffHave) == 10, "...and gets the rest after the pull"); }
   reset(); car.eng.stored = {0x0302, 0x310B}; car.eng.noFreeze = true; car.gbx.stored = {0x0730}; drive(30000);
   expect(celReady && celOut.n == 3 && celOut.kind[2] == 16 && !celOut.ffCode && !celOut.ffHave, "no freeze frame: the codes are kept anyway, the gearbox's too");
   reset(); car.eng.stored = {0x310B}; runMode01("0101"); car.kmh = 0; val[F_KMH] = 0; dtcReq = 2; serviceDtcs();

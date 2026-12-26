@@ -273,7 +273,15 @@ int main() {
     teach(); feed(2, 2600, 4000, 15, 17.8f, 100); feed(2, 4000, 5400, 11, 13.8f, 100, 0.4f); feed(1, 2000, 2000, -9, -9, 10);
     expect(!w.last.slip, "cut 17.8 -> 13.8, boost down by the same: not belt slip");
     teach(); feed(2, 2600, 4000, 15, 17.8f, 100); feed(2, 4000, 5400, 11, 17.8f, 100); feed(1, 2000, 2000, -9, -9, 10);
-    expect(w.last.slip && w.a[A_PULL].sev == 2, "still asking for 17.8 while boost falls: belt slip, red"); }
+    expect(w.last.slip && w.a[A_PULL].sev == 2, "still asking for 17.8 while boost falls: belt slip, red");
+    // the target is read every 0.45 s: the first moments of a pull still have the one from before it
+    // (log_0151: 12 psi made, "1" asked; 0.4 s later 17)
+    auto stale = [&](float psi, float tgt) { feed(1, 2000, 2000, -9, 1, 10); const float t0 = T;
+      for (float e = 0; e < 4; e += 0.05f) { In in = base(); in.rpm = 2600 + 700 * e; in.gear = 2; in.kmh = 60; in.pedal = 100; in.psi = psi;
+        in.tgtPsi = e < 0.9f ? 1 : tgt; in.tgtAt = e < 0.9f ? t0 - 0.2f : t0 + 0.9f + floorf((e - 0.9f) / 0.45f) * 0.45f; w.step(in); T += 0.05f; }
+      feed(1, 2000, 2000, -9, -9, 10); };
+    teach(); { uint16_t n0 = w.curve.n[0]; stale(14.5f, 17.8f); expect(has(w.last.binPsi[0]) && w.curve.n[0] == n0 + 1 && !w.last.held, "a target left from before the pull: that band still counts"); }
+    teach(); { float c0 = w.curve.psi[0], c1 = w.curve.psi[1]; stale(11, 10); expect(w.last.held && !w.a[A_PULL].on && w.curve.psi[0] == c0 && w.curve.psi[1] == c1, "...and if the ECU did ask for less, the unknown band isn't learned either"); } }
   printf(fails ? "%d FAILED\n" : "all watcher tests passed\n", fails);
   return fails != 0;
 }

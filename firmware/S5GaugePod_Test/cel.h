@@ -58,11 +58,12 @@ static bool within(const Rec &a, const Rec &b) {
   }
   return true;
 }
-// 1 = added, 2 = the newest one completed (it had no freeze frame), 0 = already there. The same codes
+static int bits(uint32_t v) { int k = 0; for (; v; v &= v - 1) k++; return k; }
+// 1 = added, 2 = the newest one completed (its freeze frame was missing or cut short), 0 = already there. The same codes
 // are still stored at the next key-on, and the next: that's one fault, not one a day.
 static int add(Book &b, const Rec &r) {
   if (b.n && !(b.r[0].flags & F_GONE) && within(r, b.r[0])) {
-    if (!b.r[0].ffCode && r.ffCode) { b.r[0].ffCode = r.ffCode; b.r[0].ffHave = r.ffHave; memcpy(b.r[0].ff, r.ff, sizeof(r.ff)); return 2; }
+    if (r.ffCode && (!b.r[0].ffCode || (r.ffCode == b.r[0].ffCode && bits(r.ffHave) > bits(b.r[0].ffHave)))) { b.r[0].ffCode = r.ffCode; b.r[0].ffHave = r.ffHave; memcpy(b.r[0].ff, r.ff, sizeof(r.ff)); return 2; }
     return 0;
   }
   memmove(&b.r[1], &b.r[0], sizeof(Rec) * (KEEP - 1));
