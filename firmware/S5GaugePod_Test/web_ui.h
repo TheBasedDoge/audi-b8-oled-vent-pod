@@ -17,10 +17,13 @@
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include "web_page.h"
+#include "home_link.h"          // home Wi-Fi: logs to a shared folder, firmware from it
 
 namespace web {
 
-static WebServer server(80);
+// On the pod's own address only: when it's on the home network too, nobody there can open this page
+static WebServer server(IPAddress(192, 168, 4, 1), 80);
+static volatile uint32_t usedAt = 0;                 // the page last asked for something
 static volatile int  reqPage = 0;          // +1 / -1
 static volatile bool reqPeak = false, reqRezero = false, reqFaces = false, reqRestart = false, reqLogStop = false;
 static volatile bool reqRunsClear = false;
@@ -36,6 +39,7 @@ static String jnum(float v, int dec) { char b[24]; dtostrf(v, 0, dec, b); return
 static String jobd(int f, int dec) { return obd::fresh(f, obd::ageFor(f)) ? jnum(obd::val[f], dec) : String("null"); }
 
 static void sendJson(const String &s) {
+  usedAt = millis() | 1;
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", s);
 }
@@ -138,10 +142,8 @@ static void hSettingsGet() {
   s += ",\"wifiOn\":" + String(S.wifiOn) + ",\"apSsid\":\"" + jesc(S.apSsid) + "\",\"apPass\":\"" + jesc(S.apPass) + "\"";
   {                                              // which firmware is running
     const esp_partition_t *run = esp_ota_get_running_partition();
-    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
-    if (run) esp_ota_get_state_partition(run, &st);
-    s += ",\"fw\":{\"version\":\"" FW_VERSION "\",\"built\":\"" __DATE__ " " __TIME__ "\",\"slot\":\""; s += run ? run->label : "?";
-    s += "\",\"trial\":"; s += st == ESP_OTA_IMG_PENDING_VERIFY ? "true" : "false";
+        s += ",\"fw\":{\"version\":\"" FW_VERSION "\",\"built\":\"" __DATE__ " " __TIME__ "\",\"slot\":\""; s += run ? run->label : "?";
+    s += "\",\"trial\":"; s += fwTrial ? "true" : "false";
     s += ",\"rolledBack\":"; s += esp_ota_get_last_invalid_partition() ? "true" : "false"; s += "}";
   }
   s += "}";
@@ -210,7 +212,7 @@ static void hCmd() {
   else if (d == "page") reqPage = server.arg("n").toInt() < 0 ? -1 : 1;
   else if (d == "logstop") reqLogStop = true;
   else if (d == "forget") { obd::savedAddr[0] = 0; prefs.remove("obdaddr2"); if (obd::client) obd::client->disconnect(); }
-  else if (d == "defaults") { settingsClear(prefs); obd::enabled = S.obdOn; reqFaces = true; }
+  else if (d == "defaults") { settingsClear(prefs); obd::enabled = S.obdOn; reqFaces = true; home::changed = true; }
   else if (d == "restart") reqRestart = true;
   else if (d == "glevel") gReqGLevel = true;
   else if (d == "gforget") gReqGForget = true;
@@ -391,6 +393,7 @@ static void hObdCmd() {
 }
 
 static void hRoot() {
+  usedAt = millis() | 1;
   server.sendHeader("Content-Encoding", "gzip");
   server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, "text/html", (const char *)WEB_PAGE_GZ, WEB_PAGE_GZ_LEN);
@@ -408,6 +411,7 @@ static void hUpdateChunk() {
   HTTPUpload &u = server.upload();
   if (u.status == UPLOAD_FILE_START) {
     updErr = ""; updDone = 0; updPct = 0;
+    home::fwYield();                             // a fetch from the share stops for this one
     updSize = (size_t)server.header("X-Size").toInt();
     const char *notParked = guard::parkedError(guard::parked(obd::fresh(obd::F_KMH, 3000), obd::val[obd::F_KMH], obd::state == obd::S_RUN), "Update");
     if (notParked) updErr = notParked;
@@ -883,8 +887,69 @@ static void hRuns() {
   sendJson(s);
 }
 
+// ---------------------------------------------------------------- home Wi-Fi (Settings tab)
+// The passwords go in but never come back out: only whether there is one.
+static void hHomeGet() {
+  using namespace home;
+  char m[120], f[80], nm[24]; bool bad;
+  portENTER_CRITICAL(&mux); strcpy(m, msg); strcpy(f, fwMsg); strcpy(nm, nowName); bad = msgBad; portEXIT_CRITICAL(&mux);
+  static const char *states[] = {"off", "wait", "look", "join", "on", "leave"};
+  String s = "{\"on\":"; s += S.homeOn ? "true" : "false";
+  s += ",\"ssid\":\"" + jesc(S.homeSsid) + "\",\"hasPass\":" + (S.homePass[0] ? "true" : "false");
+  s += ",\"path\":\"" + jesc(S.sharePath) + "\",\"user\":\"" + jesc(S.shareUser) + "\",\"hasSharePass\":" + (S.sharePass[0] ? "true" : "false");
+  s += ",\"autoUpd\":"; s += S.autoUpd ? "true" : "false";
+  s += ",\"st\":\""; s += states[st]; s += "\",\"msg\":\"" + jesc(m) + "\",\"bad\":" + (bad ? "true" : "false");
+  s += ",\"ip\":\""; if (st == H_ON) s += WiFi.localIP().toString(); s += "\",\"rssi\":"; s += st == H_ON ? (int)WiFi.RSSI() : 0;
+  s += ",\"waiting\":"; s += (int)waiting; s += ",\"sentLogs\":"; s += (int)sentLogs; s += ",\"sentKB\":"; s += (uint32_t)sent / 1024;
+  s += ",\"okAgo\":"; s += okAt ? String((millis() - okAt) / 1000) : String("null");
+  s += ",\"now\":\""; s += nm; s += "\",\"nowKB\":"; s += (uint32_t)nowDone / 1024; s += ",\"nowOf\":"; s += (uint32_t)nowSize / 1024;
+  s += ",\"fw\":\"" + jesc(f) + "\",\"fwPct\":" + String((int)fwPct) + ",\"fwReady\":" + (readyVer ? "true" : "false") + "}";
+  sendJson(s);
+}
+static void hHomePost() {
+  if (server.arg("do") == "now") {
+    if (!S.homeOn || !home::filledIn()) { sendJson("{\"ok\":false,\"error\":\"Fill in the network and the shared folder, switch it on and save first.\"}"); return; }
+    home::changed = true; home::askNow = true;   // from the top: also looks for firmware again
+    sendJson("{\"ok\":true}"); return;
+  }
+  auto txt = [](const char *a) { String v = server.arg(a); v.trim(); return v; };
+  String ssid = txt("ssid"), path = txt("path"), user = txt("user"), pass = server.arg("pass"), spass = server.arg("sharePass");
+  const bool on = argb("on", S.homeOn);
+  static share::Cfg t;
+  const char *why = nullptr;
+  if (ssid.length() >= sizeof(S.homeSsid)) why = "That network name is too long.";
+  else if (pass.length() >= sizeof(S.homePass) || spass.length() >= sizeof(S.sharePass)) why = "That password is too long.";
+  else if (path.length() >= sizeof(S.sharePath) || user.length() >= sizeof(S.shareUser)) why = "The folder or user name is too long.";
+  else if (pass.length() && pass.length() < 8) why = "A Wi-Fi password has at least 8 characters.";
+  else if (path.length() && !share::parsePath(path.c_str(), t)) why = "Write the folder like //192.168.1.10/pod";
+  else if (on && (!ssid.length() || !path.length())) why = "It needs the network's name and the shared folder.";
+  if (why) { sendJson(String("{\"ok\":false,\"error\":\"") + why + "\"}"); return; }
+  if (path != S.sharePath) logx::sentClear = true;               // another folder: every log goes there
+  // an empty password box means "keep the one it has", unless the name it goes with changed
+  if (pass.length()) strlcpy(S.homePass, pass.c_str(), sizeof(S.homePass)); else if (ssid != S.homeSsid) S.homePass[0] = 0;
+  if (spass.length()) strlcpy(S.sharePass, spass.c_str(), sizeof(S.sharePass)); else if (user != S.shareUser) S.sharePass[0] = 0;
+  strlcpy(S.homeSsid, ssid.c_str(), sizeof(S.homeSsid));
+  strlcpy(S.sharePath, path.c_str(), sizeof(S.sharePath)); strlcpy(S.shareUser, user.c_str(), sizeof(S.shareUser));
+  S.homeOn = on; S.autoUpd = argb("autoUpd", S.autoUpd);
+  settingsSaveHome(prefs);
+  home::changed = true;
+  Serial.println(F("[web] home Wi-Fi settings saved"));
+  sendJson("{\"ok\":true}");
+}
+static void homeStep() {                         // what the car and the pod are doing, for home::step
+  static uint32_t last = 0;
+  if (millis() - last < 50) return;
+  last = millis();
+  guard::Home h = {};
+  h.speedFresh = obd::fresh(obd::F_KMH, 3000); h.kmh = obd::val[obd::F_KMH]; h.obd = obd::state == obd::S_RUN;
+  h.inUse = usedAt && millis() - usedAt < 60000 && WiFi.softAPgetStationNum() > 0;
+  h.busy = updating || obd::dampOn || obd::dampReq || obd::scanMode != obd::SC_IDLE;
+  h.freeKB = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
+  home::step(h);
+}
+
 static void task(void *) {
-  for (;;) { server.handleClient(); vTaskDelay(pdMS_TO_TICKS(3)); }
+  for (;;) { server.handleClient(); home::fwStep(); homeStep(); vTaskDelay(pdMS_TO_TICKS(3)); }
 }
 
 static void begin() {
@@ -892,6 +957,8 @@ static void begin() {
   Serial.printf("[web] starting Wi-Fi: %u KB internal RAM free, largest block %u KB\n",
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
   bool apOk = false;
+  WiFi.persistent(false);                            // the settings are kept in Preferences: the library needn't write its own copy to the flash
+  WiFi.setHostname("s5pod");
   for (int tryN = 1; tryN <= 3 && !apOk; tryN++) {  // a failed start is retried (it has failed for lack of memory)
     apOk = WiFi.mode(WIFI_AP) && WiFi.softAP(S.apSsid, S.apPass);
     if (!apOk) { Serial.printf("[web] Wi-Fi access point didn't start (try %d of 3)\n", tryN); WiFi.mode(WIFI_OFF); delay(1500); }
@@ -930,6 +997,8 @@ static void begin() {
   server.on("/api/damper", HTTP_GET, hDampGet);
   server.on("/api/damper", HTTP_POST, hDampPost);
   server.on("/damper.csv", HTTP_GET, hDampCsv);
+  server.on("/api/home", HTTP_GET, hHomeGet);
+  server.on("/api/home", HTTP_POST, hHomePost);
   const char *hdrs[] = {"X-Size"};
   server.collectHeaders(hdrs, 1);
   server.onNotFound([] { server.send(404, "text/plain", "Not here. Open http://192.168.4.1/"); });

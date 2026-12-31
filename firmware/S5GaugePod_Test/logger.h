@@ -41,9 +41,12 @@
 #include <SD_MMC.h>
 #include <freertos/stream_buffer.h>
 #include <vector>
+#include <algorithm>
 #include "drive_sum.h"
 #ifndef LOGX_FAKE_FS
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace logx {
@@ -150,7 +153,7 @@ static const uint32_t PROBE = 400;               // numbers checked by name belo
 // entry failed), so the names are checked directly too.
 template <class F> static void forEachLog(Store &s, F cb) {
   if (!s.ok) return;
-  static uint8_t seen[(PROBE + 7) / 8];
+  uint8_t seen[(PROBE + 7) / 8];                  // on the stack: the web page and the log task both list
   memset(seen, 0, sizeof(seen));
   uint32_t lo = nextN > PROBE ? nextN - PROBE : 1;
   File root = s.fs->open("/");
@@ -209,6 +212,8 @@ static void writeOut(const uint8_t *d, size_t n) {
 
 static uint32_t lastSync = 0;
 static bool     unsynced = false;
+static uint32_t savedBytes = 0;                  // how much of the open file is saved (what a second reader can see)
+static void saveNow() { f.flush(); unsynced = false; lastSync = millis(); savedBytes = curBytes; }
 static uint32_t lastCardTry = 0;
 
 static void startFile() {
@@ -226,7 +231,7 @@ static void startFile() {
     if (cur->sd) { card.ok = false; err("couldn't create the log on the SD card - using the internal flash"); startFile(); return; }
     err("couldn't create the log file"); curName[0] = 0; return;
   }
-  open = true; curBytes = 0; dropped = 0; lastErr[0] = 0;
+  open = true; curBytes = 0; savedBytes = 0; dropped = 0; lastErr[0] = 0;
   writeOut((const uint8_t *)HEADER, strlen(HEADER));   // stays in the file buffer until the first sector
   refreshFree();
   Serial.printf("[log] recording %s on the %s\n", curName + 1, cur->label);
@@ -298,6 +303,103 @@ template <class F> static void forEachSum(const Store &, F) {}
 static bool sumOne(Store &) { return false; }
 #endif
 
+// ---------------------------------------------------------------- reading for the home upload (home_link.h)
+// The upload runs in a task whose stack is in PSRAM, which mustn't touch the flash, so it asks the log
+// task for everything: the list of logs, pieces of a log, and noting that one has been sent.
+struct Ent { uint32_t k, size; bool sd, rec; };   // size = what's saved, for the one being recorded
+static const int ENT_MAX = 1000;
+static Ent *ents = nullptr;                      // the last list, newest first (PSRAM)
+static int  entN = 0;
+enum { J_NONE, J_LIST, J_READ, J_SENT };
+static volatile uint8_t job = J_NONE;
+static struct { uint32_t k, off; bool sd; uint8_t *buf; int n, got; } jb;
+static volatile bool sentClear = false;          // another share: everything counts as not sent
+
+// Logs already on the share: number and size, so ones moved away there aren't sent again
+struct Sent { uint32_t k, size; };
+static Sent *sentTab = nullptr;
+static int  sentN = 0;
+static const char *SENT_NAME = "/sent.bin";
+static bool wasSent(uint32_t k, uint32_t size) {
+  for (int i = sentN - 1; i >= 0; i--) if (sentTab[i].k == k) return sentTab[i].size == size;
+  return false;
+}
+#ifndef LOGX_FAKE_FS
+static void sentLoad() {
+  if (!sentTab || !flash.ok) return;
+  FILE *q = fopen((String(flash.mount) + SENT_NAME).c_str(), "r");
+  if (!q) return;
+  sentN = (int)fread(sentTab, sizeof(Sent), ENT_MAX, q);
+  fclose(q);
+}
+static void sentWrite(bool all) {
+  if (!flash.ok) return;
+  FILE *q = fopen((String(flash.mount) + SENT_NAME).c_str(), all ? "w" : "a");
+  if (!q) return;
+  if (all) fwrite(sentTab, sizeof(Sent), sentN, q); else fwrite(&sentTab[sentN - 1], sizeof(Sent), 1, q);
+  fclose(q);
+}
+static int readAt(const Store &s, const String &name, uint32_t off, uint8_t *b, int n) {
+  int fd = ::open((String(s.mount) + "/" + name).c_str(), O_RDONLY);   // straight into b: no 4 KB buffer from the internal RAM
+  if (fd < 0) return -1;
+  int got = ::lseek(fd, (off_t)off, SEEK_SET) == (off_t)off ? (int)::read(fd, b, n) : -1;
+  ::close(fd);
+  return got;
+}
+#else
+static void sentLoad() {}
+static void sentWrite(bool) {}
+static int readAt(const Store &s, const String &name, uint32_t off, uint8_t *b, int n) { return fakeReadAt(s.fs, "/" + name, off, b, n); }
+#endif
+static void markSent(uint32_t k, uint32_t size) {
+  if (!sentTab || wasSent(k, size)) return;
+  bool all = false;
+  if (sentN >= ENT_MAX) { memmove(sentTab, sentTab + ENT_MAX / 2, sizeof(Sent) * (ENT_MAX - ENT_MAX / 2)); sentN = ENT_MAX - ENT_MAX / 2; all = true; }
+  sentTab[sentN++] = {k, size};
+  sentWrite(all);
+}
+static void jobStep() {                          // log task
+  if (sentClear) { sentClear = false; sentN = 0; sentWrite(true); }
+  if (job == J_NONE) return;
+  if (job == J_LIST) {
+    if (open && unsynced && (!busy || cur->sd)) saveNow();   // so what's sent is up to date
+    entN = 0;
+    for (Store *st : {&card, &flash}) forEachLog(*st, [&](const String &n, uint32_t k, uint32_t size) {
+      if (entN >= ENT_MAX) return;
+      bool rec = isRecording(*st, n);
+      ents[entN++] = {k, rec ? savedBytes : size, st->sd, rec};
+    });
+    std::sort(ents, ents + entN, [](const Ent &a, const Ent &b) { return a.k > b.k; });
+    jb.got = entN;
+  } else if (job == J_READ) {
+    Store &st = jb.sd ? card : flash;
+    String n = logName(jb.k);
+    jb.got = st.ok ? readAt(st, n, jb.off, jb.buf, jb.n) : -1;
+    if (jb.got < 0 && open && isRecording(st, n) && (!busy || st.sd)) {
+      // couldn't be opened a second time while it's being written: close it, read, and carry on where it was
+      saveNow(); f.close();
+      jb.got = readAt(st, n, jb.off, jb.buf, jb.n);
+      f = st.fs->open(curName, FILE_APPEND);
+      if (!f) { open = false; reopen = true; err("couldn't reopen the log: carrying on in a new one"); }
+    }
+  } else if (job == J_SENT) markSent(jb.k, jb.n);
+  job = J_NONE;
+}
+#ifndef LOGX_FAKE_FS
+static TaskHandle_t logTask = nullptr;
+static SemaphoreHandle_t jobDone = nullptr;
+// (upload task) Hand the log task a job and wait for it: -1 if it's stuck
+static int ask(uint8_t kind, uint32_t k = 0, bool sd = false, uint32_t off = 0, uint8_t *buf = nullptr, int n = 0) {
+  if (!logTask || !ents || !sentTab) return -1;
+  for (int i = 0; job != J_NONE; i++) { if (i > 100) return -1; vTaskDelay(pdMS_TO_TICKS(50)); }   // one that timed out before
+  xSemaphoreTake(jobDone, 0);
+  jb.k = k; jb.sd = sd; jb.off = off; jb.buf = buf; jb.n = n; jb.got = -1;
+  job = kind;
+  xTaskNotifyGive(logTask);
+  return xSemaphoreTake(jobDone, pdMS_TO_TICKS(8000)) == pdTRUE ? jb.got : -1;
+}
+#endif
+
 // One pass of the log task (every 100 ms). Split out so tools/log_test.cpp can drive it.
 static void taskStep() {
   static uint8_t chunk[SECTOR];
@@ -331,7 +433,7 @@ static void taskStep() {
     if (syncing) {                                  // engine stopped or log closing: the rest out now
       size_t n;
       while ((n = xStreamBufferReceive(sb, chunk, sizeof(chunk), 0)) > 0) writeOut(chunk, n);
-      if (open) { f.flush(); unsynced = false; lastSync = millis(); }
+      if (open) saveNow();
       syncReq = false;
       if (closing) {
         if (open) { f.close(); open = false; Serial.printf("[log] saved %s, %lu KB\n", curName + 1, (unsigned long)(curBytes / 1024)); }
@@ -343,14 +445,21 @@ static void taskStep() {
       continue;
     }
     if (open && unsynced && (sd || !busy) && millis() - lastSync > (sd ? (parked ? 2000u : 10000u) : (parked ? 4000u : 60000u))) {
-      f.flush(); unsynced = false; lastSync = millis();
+      saveNow();
     }
     return;
   }
 }
 static void task(void *) {
   lastSync = millis();
-  for (;;) { vTaskDelay(pdMS_TO_TICKS(100)); taskStep(); }
+#ifndef LOGX_FAKE_FS
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));  // every 100 ms, or straight away for the upload
+    bool had = job != J_NONE;
+    taskStep(); jobStep();
+    if (had && job == J_NONE) xSemaphoreGive(jobDone);
+  }
+#endif
 }
 
 // Highest log number in both places, so names never repeat
@@ -402,7 +511,14 @@ static bool begin(bool allowFormat = true) {
   refreshFree();
   Serial.printf("[log] logging to the %s, next log %04lu%s\n", card.ok ? card.label : flash.label, (unsigned long)nextN,
                 card.ok ? "" : " (no SD card found)");
+#ifndef LOGX_FAKE_FS
+  ents = (Ent *)ps_malloc(sizeof(Ent) * ENT_MAX); sentTab = (Sent *)ps_malloc(sizeof(Sent) * ENT_MAX);
+  jobDone = xSemaphoreCreateBinary();
+  sentLoad();
+  xTaskCreatePinnedToCore(task, "log", 6144, nullptr, 1, &logTask, 0);
+#else
   xTaskCreatePinnedToCore(task, "log", 6144, nullptr, 1, nullptr, 0);
+#endif
   return true;
 }
 

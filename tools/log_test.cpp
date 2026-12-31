@@ -39,6 +39,7 @@ static int listed(bool recordingOnly) {
   return n;
 }
 
+static char line10[16];
 int main() {
   SD_MMC.d.present = false;                      // start with no card
   logx::flash.ok = true; logx::fsOk = true;
@@ -179,6 +180,36 @@ int main() {
   expect(bad == 0 && rows > 0, "every row in the file is whole (18 fields)");
   expect(ordered, "and in order");
   printf("     %d rows kept, %u dropped\n", rows, (unsigned)(logx::dropped - d9));
+
+  printf("10. the home upload: listing and reading, the log being recorded too\n");
+  logx::ents = (logx::Ent *)malloc(sizeof(logx::Ent) * logx::ENT_MAX); logx::sentTab = (logx::Sent *)malloc(sizeof(logx::Sent) * logx::ENT_MAX);
+  auto ask = [](uint8_t kind, uint32_t k = 0, uint32_t off = 0, uint8_t *b = nullptr, int n = 0) { logx::jb.k = k; logx::jb.sd = false; logx::jb.off = off; logx::jb.buf = b; logx::jb.n = n; logx::job = kind; logx::jobStep(); return logx::jb.got; };
+  disk.files["/log_0011.csv"].durable = disk.files["/log_0011.csv"].data.size();
+  for (int pass = 0; pass < 2; pass++) {
+    disk.oneAtATime = pass == 1;
+    for (int i = 0; i < 40; i++) tick(true, false);
+    std::string got; uint32_t k = 0; int recs = 0; std::string nm; bool order = true, whole = true;
+    for (int round = 0; round < 8; round++) {                 // topped up every 5 s
+      int n = ask(logx::J_LIST);
+      for (int i = 1; i < n; i++) if (logx::ents[i].k > logx::ents[i - 1].k) order = false;
+      recs = 0; for (int i = 0; i < n; i++) if (logx::ents[i].rec) { recs++; k = logx::ents[i].k; nm = logx::curName;
+        while (got.size() < logx::ents[i].size) { uint8_t b[3000]; int w = std::min<int>(sizeof(b), logx::ents[i].size - got.size()); int r = ask(logx::J_READ, k, got.size(), b, w); if (r != w) { whole = false; break; } got.append((char *)b, r); } }
+      for (int j = 0; j < 50; j++) tick(true, false);
+    }
+    for (int i = 0; i < 170; i++) tick(false, false);
+    const std::string &all = disk.files[nm].data;
+    expect(order && recs == 1, pass ? "a file system that won't open it twice: listed" : "newest first, one of them recording");
+    expect(whole && got.size() > 5000 && all.compare(0, got.size(), got) == 0, "what was read is the start of the finished log");
+    expect(body(disk.files[nm]) == sent && logx::lastErr[0] == 0, "and the log itself has every line, in one file");
+  }
+  disk.oneAtATime = false;
+  expect(ask(logx::J_READ, 9999, 0, (uint8_t *)line10, 10) < 0, "a log deleted meanwhile: says so");
+  ask(logx::J_SENT, 11, 0, nullptr, 11);
+  expect(logx::wasSent(11, 11) && !logx::wasSent(11, 12) && !logx::wasSent(12, 11), "sent logs are remembered by number and size");
+  for (int i = 100; i < 1700; i++) logx::markSent(i, i * 3);
+  expect(logx::sentN <= logx::ENT_MAX && logx::wasSent(1699, 5097) && logx::wasSent(1250, 3750), "...the last 500 at least");
+  logx::sentClear = true; logx::jobStep();
+  expect(!logx::wasSent(1699, 5097), "another share: all to be sent again");
 
   printf(fails ? "%d FAILED\n" : "all logger tests passed\n", fails);
   return fails != 0;

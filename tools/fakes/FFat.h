@@ -50,6 +50,7 @@ struct FakeDisk {
   std::vector<Op> ops;
   size_t total = 9900000;
   bool present = true, failWrites = false, listingBroken = false;   // listingBroken: reading the folder finds nothing
+  bool oneAtATime = false; std::string openW;        // oneAtATime: a file open for writing can't be opened again
 };
 extern bool fakeBusyNow;
 
@@ -64,11 +65,12 @@ class File {
     auto &f = d->files[name_]; f.data.append((const char *)b, n); pos += n;
     d->ops.push_back({fakeNow, 'w', n, pos, fakeBusyNow}); return n; }
   void flush() { if (!d->present) return; auto &f = d->files[name_]; f.durable = f.data.size(); d->ops.push_back({fakeNow, 's', 0, pos, fakeBusyNow}); }
-  void close() { if (ok && !isDir) flush(); ok = false; }
+  void close() { if (ok && !isDir) { flush(); if (d->openW == name_) d->openW.clear(); } ok = false; }
   String getNextFileName(bool *dir) { if (dir) *dir = false; return li < list.size() ? String(list[li++]) : String(); }
 };
 #define FILE_WRITE "w"
 #define FILE_READ "r"
+#define FILE_APPEND "a"
 namespace fs {
 class FS {
  public:
@@ -78,7 +80,7 @@ class FS {
     if (!d.present) return f;
     f.ok = true;
     if (!strcmp(n, "/")) { f.isDir = true; if (!d.listingBroken) for (auto &kv : d.files) f.list.push_back(kv.first); return f; }
-    f.name_ = n; if (mode[0] == 'w') d.files[n] = FakeDisk::F(); return f;
+    f.name_ = n; if (mode[0] == 'w') d.files[n] = FakeDisk::F(); if (mode[0] != 'r') { d.openW = n; f.pos = d.files[n].data.size(); } return f;
   }
   File open(const String &n, const char *mode = "r") { return open(n.c_str(), mode); }
   bool remove(const String &n) { return d.files.erase(n.s) > 0; }
@@ -97,3 +99,11 @@ extern FakeFFat FFat;
 extern FakeSD SD_MMC;
 static inline bool fakeFileExists(fs::FS *fs, const String &path) { return fs->d.present && fs->d.files.count(path.s) > 0; }
 static inline uint32_t fakeFileSize(fs::FS *fs, const String &path) { auto it = fs->d.files.find(path.s); return it == fs->d.files.end() ? 0 : (uint32_t)it->second.data.size(); }
+// what a second reader sees: only what has been saved
+static inline int fakeReadAt(fs::FS *fs, const String &path, uint32_t off, uint8_t *b, int n) {
+  auto it = fs->d.files.find(path.s);
+  if (!fs->d.present || it == fs->d.files.end() || (fs->d.oneAtATime && fs->d.openW == path.s)) return -1;
+  size_t have = it->second.durable; if (off >= have) return 0;
+  if (off + (size_t)n > have) n = (int)(have - off);
+  memcpy(b, it->second.data.data() + off, n); return n;
+}

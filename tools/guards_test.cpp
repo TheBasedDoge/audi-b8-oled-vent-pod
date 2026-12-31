@@ -36,6 +36,30 @@ int main() {
   expect(!trimValid(1.51f) && !trimValid(-1.6f), "values outside are reset");
   expect(!trimValid(NAN), "garbage (NaN) is reset");
 
+  printf("4. a new firmware's first runs\n");
+  auto runs = [](const char *how) { int sc = 0, n = 0; for (const char *c = how; *c; c++, n++) { sc = trialStart(sc, *c == 'c'); if (sc < 0) return n; } return -1; };   // c = after a crash, p = after a power cut
+  expect(runs("pppp") == -1, "power dips while cranking, three in a row: kept (1.3.6 went back after one)");
+  expect(runs("pcccccc") == 3, "3 crashes: goes back at the next start");
+  expect(runs("pppppppppp") == 6, "6 starts that never reach 30 s (a hang): goes back");
+  expect(runs("pcpc") == -1 && runs("cp") == -1, "two crashes among others: not yet; a crash before the update doesn't count");
+  expect(fetched(0, 10400, 0) == FETCH_NONE && fetched(10401, 10401, 0) == FETCH_DONE, "a fetched update that's now running");
+  expect(fetched(10401, 10400, 0) == FETCH_AGAIN && fetched(10401, 10400, 1) == FETCH_BAD, "one that isn't: once more, then not again");
+
+  printf("5. home Wi-Fi\n");
+  auto H = [](bool fresh, float kmh, bool obd) { Home h = {}; h.ready = h.work = true; h.speedFresh = fresh; h.kmh = kmh; h.obd = obd; h.freeKB = 55; return h; };
+  Home h = H(true, 0, true);
+  expect(homeLook(h) && homeLook(H(true, 20, true)), "parked or creeping up the drive: looks");
+  expect(!homeLook(H(true, 50, true)) && !homeLook(H(false, 0, true)), "driving, or no speed just now: doesn't");
+  expect(homeLook(H(false, 0, false)), "no adapter (bench): looks");
+  h.inUse = true; expect(!homeLook(h), "the pod's page is in use: waits");
+  h.asked = true; expect(homeLook(h), "...unless it was asked to");
+  h.busy = true; expect(!homeLook(h) && homeLeave(h), "an update or a scan: doesn't, and lets go");
+  h = H(true, 0, true); h.work = false; expect(!homeLook(h), "nothing to send: doesn't");
+  h = H(true, 0, true); h.freeKB = 20; expect(!homeLook(h) && !homeLeave(h), "short of memory: doesn't start, may finish");
+  h.freeKB = 10; expect(homeLeave(h), "nearly out: lets go");
+  expect(!homeLeave(H(true, 30, true)) && homeLeave(H(true, 45, true)), "driving off: lets go over 40 km/h");
+  h = H(true, 0, true); h.ready = false; expect(!homeLook(h) && homeLeave(h), "switched off");
+
   printf(fails ? "%d FAILED\n" : "all guard tests passed\n", fails);
   return fails != 0;
 }

@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.3.6 (2026-12-26). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.4.0 (2026-12-30). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -257,9 +257,9 @@ Headlights count as on above 1.2 V and off below 0.7 V on the wire (`LIGHT_ON_V`
 | PSRAM | **OPI PSRAM** |
 | Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) |
 
-Libraries (Library Manager): **GFX Library for Arduino** (moononournation), **Adafruit ADS1X15** and **NimBLE-Arduino** (h2zero, 2.x). WebServer, FFat, Preferences and mDNS come with the ESP32 core. U8g2 is no longer needed. The partition scheme must be **16M Flash (3MB APP/9.9MB FATFS)**: the app is about 1.6 MB and the logs live in the 9.9 MB FATFS part.
+Libraries (Library Manager): **GFX Library for Arduino** (moononournation), **Adafruit ADS1X15** and **NimBLE-Arduino** (h2zero, 2.x). A trimmed copy of libsmb2 comes with the sketch (`src/smb2`). WebServer, FFat, Preferences and mDNS come with the ESP32 core. U8g2 is no longer needed. The partition scheme must be **16M Flash (3MB APP/9.9MB FATFS)**: the app is about 1.6 MB and the logs live in the 9.9 MB FATFS part.
 
-Built with esp32 core 3.3.12, GFX Library 1.6.9 and Adafruit ADS1X15 2.6.2. The app is about 1.9 MB of the 3 MB slot (60 %). Version 1.1 compiles with no warnings at `--warnings all` (NimBLE-Arduino 2.5.2) and passes the desktop tests. The version number is `FW_VERSION` in `config.h`: raise it with every build that goes into the car and add a line to *Version history*.
+Built with esp32 core 3.3.12, GFX Library 1.6.9 and Adafruit ADS1X15 2.6.2. The app is about 2.1 MB of the 3 MB slot (67 %). The sketch compiles with no warnings of its own at `--warnings all` (NimBLE-Arduino 2.5.2; libsmb2 gives a few harmless ones) and passes the desktop tests. The version number is `FW_VERSION` in `config.h`: raise it with every build that goes into the car and add a line to *Version history*.
 
 ### Files
 
@@ -273,6 +273,9 @@ Built with esp32 core 3.3.12, GFX Library 1.6.9 and Adafruit ADS1X15 2.6.2. The 
 | `obd_ble.h` / `obd_parse.h` | Veepeak BLE (ELM327) client, the poll list (engine, gearbox, sport differential, steering), talking to other modules, the identifier finder and module sweep, and the reply parser, including multi-frame replies (parser unit-tested by `tools/obd_test.cpp`) |
 | `logger.h` | CSV drive logs on the microSD card, or the FFat partition without one (tested by `tools/log_test.cpp` against fake storage in `tools/fakes/`) |
 | `web_ui.h` / `web_page.h` | Wi-Fi access point and web server; the page is `tools/web/index.html`, gzipped by `tools/gen_web.py` |
+| `home_link.h` | Home Wi-Fi: when to join and let go, sending logs, fetching firmware (tested by `tools/home_test.cpp`: a whole trip home against a real Samba server; see *Home Wi-Fi*) |
+| `share_sync.h` | The shared folder itself: connect, send a log from where its copy ends, find and read firmware (tested by `tools/share_test.cpp`; `sh tools/share_test.sh` runs both and needs `samba` installed) |
+| `src/smb2/` | libsmb2, the SMB 2/3 client (LGPL 2.1, unmodified apart from include lines; `tools/vendor_smb2.py` makes this copy) |
 | `imu.h` / `imu_cal.h` | QMI8658 motion sensor driver, and the G-meter maths: learning level and forward, car-frame g, peaks (tested by `tools/imu_test.cpp` with simulated drives) |
 | `perf.h` | Performance timers: 0–60, 60–130 and ¼ mile from the G-meter and OBD speed (tested by `tools/perf_test.cpp` with a simulated S5) |
 | `scan_logic.h` | The identifier finder's table and ranking (OBD tab → *Find an identifier*; tested by `tools/scan_test.cpp`) |
@@ -562,8 +565,28 @@ Once the pod is in the vent, new builds go in from the phone: **Settings → Fir
 How it's kept safe:
 - The new build is written into the other 3 MB app slot (the `16M Flash (3MB APP/9.9MB FATFS)` scheme has two) while the old one keeps running. The pod only restarts into it if the whole file arrived and its checksum is right; an interrupted upload changes nothing.
 - Refused while the car is moving. The log is closed first, so nothing is lost.
-- The new build starts on trial. If it crashes, hangs or resets before it has run 30 s, the bootloader goes back to the previous build by itself, and the splash says `UPDATE FAILED: PREVIOUS FIRMWARE KEPT`. After 30 s of normal running it's kept (`[ota] new firmware ... kept`). The Firmware card shows the running build's version, date and slot.
-- The first build with this feature has to go in over USB. Builds flashed over USB are always trusted (no trial).
+- The new build starts on trial until it has run 30 s (`[ota] new firmware has run 30 s: kept`). After 3 crashes, or 6 starts that never got that far, it goes back to the previous build by itself, and the splash says `UPDATE FAILED: PREVIOUS FIRMWARE KEPT`. Up to 1.3.6 the bootloader's own trial did this, after a single short start: the supply dipping while the engine cranked was enough to undo a good update. The Firmware card shows the running build's version, date and slot.
+- The first build with this feature has to go in over USB. A build flashed over USB has no previous one to go back to, so its trial changes nothing.
+
+### Home Wi-Fi
+
+From 1.4.0. Parked at home, the pod joins the house Wi-Fi next to its own, copies its logs to a shared folder and fetches newer firmware from it. Everything is on the web page: **Settings → Home Wi-Fi**.
+
+**Setting it up**
+1. On a computer or server that's on when you get home, share a folder and give a user write access to it. A login made just for the pod is best: the pod keeps the password in its flash unencrypted.
+2. On the pod's page fill in the network (2.4 GHz), its password, the folder (`\\192.168.1.10\pod`, or a folder inside the share: `\\192.168.1.10\pod\S5`), the user and its password. Use the computer's address, reserved for it in the router; Windows names often don't resolve from the pod.
+3. Save, then **Try it now**. The card says what it's doing, or what's wrong.
+
+**In the folder:** `logs/` (made by the pod) and `firmware/` (optional). Firmware is any `S5GaugePod_vX.Y.Z.bin` in `firmware/` or `firmware/release/` with a higher version than the one running.
+
+**What it does, in order:** the newest log, a look for firmware, every other log not sent yet, and then the log being recorded topped up every 5 s until the key is off, because the pod loses power with it. What's left of a drive goes at the next start at home. `LOGS SENT` shows once it has caught up. Any other time it lets go of the network when there's nothing left to do.
+
+- **When it looks:** at 25 km/h or less, soon after slowing down and then every 30 s; one quick look on the router's last channel, all channels now and then. It lets go over 40 km/h. Not while the pod's own page is in use (joining moves the pod's network to the router's channel, which drops the phone for a moment), nor during an update, a scan or the damper test, nor with under 34 KB of internal RAM free.
+- **Sending** starts where the copy on the share ends, after checking its last 512 bytes against the pod's, so an interrupted log carries on. A different drive with the same number (the pod's storage was formatted) gets its own name, `log_0007_2.csv`. Nothing on the share is ever deleted. Logs already sent are remembered (`/ffat/sent.bin`), so they can be moved elsewhere; another folder in the settings sends everything again.
+- **Firmware** is fetched only while parked, into the other app slot, and checked against its own checksum. The pod says `1.4.1 READY: NEXT START` and changes over at the next key-on. One that doesn't take (it fails its trial, or its file name gives a version it isn't) is tried twice at most, then skipped. Nothing is fetched while the running build is itself on trial.
+- **The pod's page isn't offered on the home network:** the server listens on 192.168.4.1 only. A home network that uses 192.168.4.x itself can't be joined.
+- **Tasks:** the network side runs in its own task with its stack in PSRAM (internal RAM is short with Wi-Fi and Bluetooth up). Such a task must never use the flash, so the log task reads the logs for it and the web task writes the firmware.
+- **Bluetooth:** the Wi-Fi library stops the chip if a network is joined with modem sleep off while Bluetooth is on, so sleep is switched on first.
 
 ### If it resets or freezes
 
@@ -713,6 +736,12 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.4.0 (2026-12-30)
+
+- **Home Wi-Fi**: parked at home, the pod copies its logs to a shared folder and fetches new firmware from it. See *Home Wi-Fi*.
+- Fixed: losing power within 30 s of the first start on a new firmware (a dip while cranking) undid the update. It now takes 3 crashes, or 6 starts that never reach 30 s.
+- Fixed: the Logs tab and the log task could list the logs at the same moment and miss some.
 
 ### 1.3.6 (2026-12-26)
 

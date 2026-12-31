@@ -36,6 +36,10 @@ struct Settings {
   // logging
   bool    logOn, logEngineOnly;
   uint8_t logHz;
+  // home Wi-Fi: logs out to a shared folder, firmware in from it (home_link.h). Kept as plain text in the
+  // flash, so give the pod its own login for the share.
+  bool    homeOn, autoUpd;
+  char    homeSsid[33], homePass[65], sharePath[128], shareUser[64], sharePass[64];
 };
 
 static Settings S;
@@ -53,6 +57,7 @@ static void settingsDefaults(Settings &s) {
   s.obdOn = OBD_ENABLED;
   strlcpy(s.obdName, OBD_BLE_NAMES, sizeof(s.obdName));
   s.logOn = LOG_ENABLED; s.logEngineOnly = LOG_ENGINE_ONLY; s.logHz = LOG_HZ;
+  s.homeOn = false; s.autoUpd = true; s.homeSsid[0] = s.homePass[0] = s.sharePath[0] = s.shareUser[0] = s.sharePass[0] = 0;
 }
 
 static void settingsLoad(Preferences &p) {
@@ -96,6 +101,13 @@ static void settingsLoad(Preferences &p) {
   S.logOn       = p.getBool("s.log", S.logOn);
   S.logEngineOnly = p.getBool("s.loge", S.logEngineOnly);
   S.logHz       = p.getUChar("s.loghz", S.logHz);
+  S.homeOn      = p.getBool("s.home", S.homeOn);
+  S.autoUpd     = p.getBool("s.aupd", S.autoUpd);
+  if (p.isKey("s.hssid")) p.getString("s.hssid", S.homeSsid, sizeof(S.homeSsid));
+  if (p.isKey("s.hpass")) p.getString("s.hpass", S.homePass, sizeof(S.homePass));
+  if (p.isKey("s.shpath")) p.getString("s.shpath", S.sharePath, sizeof(S.sharePath));
+  if (p.isKey("s.shuser")) p.getString("s.shuser", S.shareUser, sizeof(S.shareUser));
+  if (p.isKey("s.shpass")) p.getString("s.shpass", S.sharePass, sizeof(S.sharePass));
   // sanity: a bad value must never brick the gauge
   if (!(S.vPerPsi > 0.02f && S.vPerPsi < 0.3f)) S.vPerPsi = AWE_V_PER_PSI;
   if (S.logHz < 1 || S.logHz > 25) S.logHz = LOG_HZ;
@@ -120,10 +132,16 @@ static void settingsSave(Preferences &p) {
   p.putBool("s.obd", S.obdOn); p.putString("s.obdn", S.obdName);
   p.putBool("s.log", S.logOn); p.putBool("s.loge", S.logEngineOnly); p.putUChar("s.loghz", S.logHz);
 }
+static void settingsSaveHome(Preferences &p) {    // its own form on the page
+  p.putBool("s.home", S.homeOn); p.putBool("s.aupd", S.autoUpd);
+  p.putString("s.hssid", S.homeSsid); p.putString("s.hpass", S.homePass);
+  p.putString("s.shpath", S.sharePath); p.putString("s.shuser", S.shareUser); p.putString("s.shpass", S.sharePass);
+}
 
 static void settingsClear(Preferences &p) {
   const char *keys[] = {"s.vpp", "s.trim", "s.oilt", "s.aal", "s.apl", "s.alc", "s.awu", "s.wuo", "s.wuc", "s.wuk", "s.wug", "s.wud", "s.rol", "s.lag", "s.red", "s.shift", "s.redl", "s.phold", "s.tell", "s.digi", "s.night", "s.bday", "s.bmin",
-                        "s.bmax", "s.wifi", "s.ssid", "s.pass", "s.obd", "s.obdn", "s.log", "s.loge", "s.loghz"};
+                        "s.bmax", "s.wifi", "s.ssid", "s.pass", "s.obd", "s.obdn", "s.log", "s.loge", "s.loghz",
+                        "s.home", "s.aupd", "s.hssid", "s.hpass", "s.shpath", "s.shuser", "s.shpass"};
   for (const char *k : keys) p.remove(k);
   settingsDefaults(S);
 }

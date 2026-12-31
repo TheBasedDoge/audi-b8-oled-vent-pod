@@ -200,6 +200,8 @@ static const char *CEL_PATH = "/ffat/cel.bin", *CEL_TMP = "/ffat/cel.tmp";
 cel::Book        *gCel = nullptr;                // PSRAM; the web task copies it under celMux
 portMUX_TYPE      celMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool     celClearReq = false;           // from the web page
+bool              fwTrial = false;               // this build hasn't run its first 30 s yet
+char              updatedTo[24] = "";            // "UPDATED TO 1.4.1", shown once after the splash
 uint16_t          bootNo = 0;                    // power-on count (records from before the clock are matched by it)
 
 // Shared between sensor task (core 0) and UI loop (core 1).
@@ -1722,20 +1724,38 @@ static void splashFade(bool in, uint32_t ms) {
 // ---------------------------------------------------------------------
 //  Setup / loop
 // ---------------------------------------------------------------------
-// Firmware updates over Wi-Fi (web_ui.h): a new build starts "on trial". The core would
-// confirm it straight away at boot; instead it's confirmed only after 30 s of normal running
-// (otaConfirm in the loop), so a build that crashes or hangs early is undone by the bootloader
-// at the next reset, back to the build that installed it.
-extern "C" bool verifyRollbackLater() { return true; }
-static void otaConfirm() {
-  const esp_partition_t *run = esp_ota_get_running_partition();
-  esp_ota_img_states_t st;
-  if (run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
-    esp_ota_mark_app_valid_cancel_rollback();
-    Serial.printf("[ota] new firmware (%s) has run 30 s: kept\n", run->label);
-  }
+// A new build starts "on trial": until it has run 30 s, every start is counted, and after 3 crashes or 6
+// starts that never got that far it goes back to the build before (guard::trialStart). The bootloader's
+// own trial undoes a build after a single short start, and the supply dipping while the engine cranks is
+// enough for that, so it's told yes at once (the core does that before setup()); a build that can't even
+// get that far is still undone by the bootloader.
+extern "C" bool verifyRollbackLater() { return false; }
+static uint32_t fwId() {                           // this build (version and build time)
+  uint32_t h = 2166136261u;
+  for (const char *c = FW_VERSION __DATE__ __TIME__; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+  return h ? h : 1;
 }
-
+static void trialBegin() {
+  if (prefs.getUInt("fwok", 0) == fwId()) return;
+  fwTrial = true;
+  if (prefs.getUInt("fwtry", 0) != fwId()) { prefs.putUInt("fwtry", fwId()); prefs.putUChar("fwtryn", 0); }   // its first start
+  esp_reset_reason_t r = esp_reset_reason();
+  int n = guard::trialStart(prefs.getUChar("fwtryn", 0), r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT);
+  if (n < 0) {
+    Serial.println(F("[ota] this firmware keeps failing to start: going back to the previous one"));
+    prefs.putUChar("fwtryn", 0);
+    esp_ota_mark_app_invalid_rollback_and_reboot();  // comes back only if there's nothing to go back to (flashed over USB)
+    Serial.println(F("[ota] there is no previous firmware to go back to"));
+    n = 1;
+  }
+  prefs.putUChar("fwtryn", (uint8_t)n);
+}
+static void otaConfirm() {
+  if (!fwTrial) return;
+  prefs.putUInt("fwok", fwId()); prefs.remove("fwtry"); prefs.remove("fwtryn");
+  fwTrial = false;
+  Serial.println(F("[ota] new firmware has run 30 s: kept"));
+}
 // Start-up timing, printed with "first page ready"
 static char     bootSteps[160] = "";
 static uint32_t bootLast = 0;
@@ -1777,6 +1797,8 @@ void setup() {
 
   prefs.begin("gaugepod", false);
   bootNo = (uint16_t)(prefs.getUShort("boot", 0) + 1); prefs.putUShort("boot", bootNo);
+  trialBegin();
+  if (home::startCheck(share::versionOf(FW_VERSION))) snprintf(updatedTo, sizeof(updatedTo), "UPDATED TO %s", FW_VERSION);
   {                                    // an update that didn't start properly was undone: say so once
     const esp_partition_t *bad = esp_ota_get_last_invalid_partition();
     uint32_t seen = prefs.getUInt("otabad", 0);
@@ -2284,6 +2306,8 @@ void loop() {
     // the Wi-Fi didn't start: say so once (the web page is the only way to reach the settings)
     { static bool said = false;
       if (!said && web::failed && readyAt && now > readyAt + 2000) { said = true; toast("WI-FI DID NOT START", 8000); } }
+  if (home::toastReq) { toast(home::toastText, 4000); home::toastReq = false; }
+  if (updatedTo[0] && readyAt && now > readyAt + 1500) { toast(updatedTo, 4000); updatedTo[0] = 0; }
     // once per key-on, after the sweep and while standing still: what's due, as a toast
     static bool told = false;
     if (!told && readyAt && now > readyAt + 4000) {

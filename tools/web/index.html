@@ -350,6 +350,26 @@ section[hidden] { display: none; }
       </div>
       <p class="note" id="setnote">Wi-Fi changes take effect after a restart. Everything else applies straight away.</p>
     </form>
+    <h2>Home Wi-Fi</h2>
+    <p class="note">When you park at home the pod joins your Wi-Fi, copies its drive logs to a shared folder on your network, and picks up new firmware from the same folder. Its own Wi-Fi stays on.</p>
+    <form id="homeform" autocomplete="off">
+      <div class="field"><label for="homeOn">Use home Wi-Fi</label><input id="homeOn" type="checkbox"></div>
+      <div class="field"><label for="homeSsid">Home network<span>2.4 GHz, spelled exactly as your phone shows it</span></label><input id="homeSsid" type="text" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <div class="field"><label for="homePass">Its password</label><input id="homePass" type="password" maxlength="64" autocomplete="new-password"></div>
+      <div class="field" style="display:block"><label for="sharePath">Shared folder<span>The computer's address and the share, like \\192.168.1.10\pod. An address is safer than a name.</span></label><input id="sharePath" style="display:block;width:100%;margin-top:8px" type="text" maxlength="120" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="\\192.168.1.10\pod"></div>
+      <div class="field"><label for="shareUser">User for the share<span>Best a login made just for the pod: it's stored in the pod unencrypted</span></label><input id="shareUser" type="text" maxlength="60" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <div class="field"><label for="sharePass">Its password</label><input id="sharePass" type="password" maxlength="62" autocomplete="new-password"></div>
+      <div class="field"><label for="autoUpd">Fetch new firmware<span>From the folder's <b>firmware</b> subfolder, while parked. It starts at the next key-on.</span></label><input id="autoUpd" type="checkbox"></div>
+      <div class="row" style="margin-top:16px">
+        <button type="submit" class="primary">Save home Wi-Fi</button>
+        <button type="button" id="b-homenow">Try it now</button>
+      </div>
+    </form>
+    <div class="dial calib" id="homecard" style="margin-top:12px" hidden>
+      <dl class="facts" id="homefacts"></dl>
+      <div class="fwbar" id="homebarwrap" hidden><div id="homebar"></div></div>
+    </div>
+    <p class="note" id="homenote"></p>
     <h2>Firmware</h2>
     <p class="note">Install a new build without the USB cable. In the Arduino IDE use Sketch → Export Compiled Binary, then pick <b>S5GaugePod_Test.ino.bin</b> from the sketch's build folder. The pod keeps running while it uploads, then restarts into the new build. If that build doesn't start properly, the pod goes back to this one by itself.</p>
     <div class="dial calib">
@@ -458,7 +478,7 @@ section[hidden] { display: none; }
     if (tab === "obd") { loadSelf(); loadDtc(); loadCel(); loadDamp(); }
     if (tab === "logs") loadLogs();
     if (tab === "runs") loadRuns();
-    if (tab === "set") loadSettings();
+    if (tab === "set") { loadSettings(); loadHome(true); }
   });
 
   // ---------------------------------------------------------- arc (top half, -14.7 .. 30 psi)
@@ -745,7 +765,7 @@ section[hidden] { display: none; }
     toast(r.ok ? (r.restart ? "Saved. Restart the pod for Wi-Fi changes." : "Settings saved") : "Not saved: " + (r.error || "check the values"));
     loadSettings();
   };
-  $("b-defaults").onclick = () => { if (confirm("Reset every setting to the firmware defaults?")) post("/api/cmd", { do: "defaults" }).then(() => { toast("Defaults restored"); loadSettings(); }); };
+  $("b-defaults").onclick = () => { if (confirm("Reset every setting to the firmware defaults?")) post("/api/cmd", { do: "defaults" }).then(() => { toast("Defaults restored"); loadSettings(); loadHome(true); }); };
   // ---------------------------------------------------------- firmware update
   function showFw(fw) {
     if (!fw) return;
@@ -795,6 +815,44 @@ section[hidden] { display: none; }
       } catch (e) { if (tries > 40) { clearInterval(t); $("fwnote").textContent = "The pod hasn't come back yet. Reconnect to its Wi-Fi and reload this page."; } }
     }, 1500);
   }
+  // ---------------------------------------------------------- home Wi-Fi
+  let homeFilled = false, homeAsked = 0;
+  async function loadHome(fill) {
+    let h; try { h = await get("/api/home"); } catch (e) { return; }
+    if (fill || !homeFilled) {                     // the boxes only when asked: not over what's being typed
+      homeFilled = true;
+      $("homeOn").checked = h.on; $("autoUpd").checked = h.autoUpd;
+      $("homeSsid").value = h.ssid; $("sharePath").value = h.path; $("shareUser").value = h.user;
+      $("homePass").value = $("sharePass").value = "";
+      $("homePass").placeholder = h.hasPass ? "saved" : ""; $("sharePass").placeholder = h.hasSharePass ? "saved" : "";
+    }
+    const state = { off: "Off", wait: "Not connected", look: "Looking", join: "Joining", on: `Connected, ${h.ip}`, leave: "Letting go" }[h.st];
+    const rows = [["Home network", state]];
+    if (h.msg) rows.push([h.bad ? "Problem" : "Logs", h.now && h.nowOf ? `Sending ${h.now.replace(".csv", "")}, ${h.nowKB} of ${h.nowOf} KB` : h.msg]);
+    if (h.okAgo != null && !(h.waiting > 0)) rows.push(["All sent", ago(h.okAgo)]);
+    if (h.waiting > 0) rows.push(["Waiting", `${h.waiting} log${h.waiting === 1 ? "" : "s"}`]);
+    if (h.fw) rows.push(["Firmware", h.fwPct >= 0 ? `${h.fw}, ${h.fwPct}%` : h.fw]);
+    $("homecard").hidden = !h.on;
+    $("homefacts").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+    const pct = h.fwPct >= 0 ? h.fwPct : h.now && h.nowOf ? h.nowKB / h.nowOf * 100 : -1;
+    $("homebarwrap").hidden = pct < 0; if (pct >= 0) $("homebar").style.width = pct.toFixed(0) + "%";
+    if (homeAsked && (h.okAgo != null && h.okAgo < 5 || h.bad)) { homeAsked = 0; $("homenote").textContent = ""; }
+  }
+  $("homeform").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await post("/api/home", { on: $("homeOn").checked ? 1 : 0, autoUpd: $("autoUpd").checked ? 1 : 0, ssid: $("homeSsid").value, pass: $("homePass").value,
+                                        path: $("sharePath").value, user: $("shareUser").value, sharePass: $("sharePass").value });
+    if (!r.ok) { toast("Not saved: " + (r.error || "check the values")); return; }
+    toast("Home Wi-Fi saved"); loadHome(true);
+  };
+  $("b-homenow").onclick = async () => {
+    const r = await post("/api/home", { do: "now" });
+    if (!r.ok) { toast(r.error || "Not now"); return; }
+    homeAsked = Date.now();
+    $("homenote").textContent = "Trying. Joining your home network can drop this phone off the pod's Wi-Fi for a few seconds: if this page stops, reconnect to the pod and it carries on.";
+  };
+  setInterval(() => { if (tab === "set" && !document.hidden && (homeAsked || !$("homecard").hidden)) loadHome(); }, 2000);
+
   $("b-restart").onclick = () => { if (confirm("Restart the pod? The screen goes dark for a few seconds.")) post("/api/cmd", { do: "restart" }).then(() => toast("Restarting")); };
 
   // ---------------------------------------------------------- logs
@@ -810,6 +868,9 @@ section[hidden] { display: none; }
       : now + `${saved} drive${saved === 1 ? "" : "s"} saved, ${freeTxt} free` + (d.sd ? "." : " (no SD card).") +
         (d.where !== "sd" && d.worstMs ? ` Slowest flash write ${d.worstMs} ms.` : "") + (d.err ? ` Problem: ${d.err}` : "") +
         (d.flashBad ? " The internal storage didn't mount (a power cut at a bad moment). It has been left as it is, with the Health history in it; formatting erases that and makes it usable again." : "");
+    get("/api/home").then(h => {
+      if (h.on) $("logsum").textContent += h.waiting > 0 ? ` ${h.waiting} still to go to the shared folder.` : h.okAgo != null ? ` All sent to the shared folder ${ago(h.okAgo)}.` : " They go to the shared folder at home.";
+    }).catch(() => {});
     $("b-logtoggle").textContent = d.open ? "Stop this log" : (d.on ? "Logging is on" : "Logging is off");
     $("b-logtoggle").disabled = !d.open;
     $("b-fmt").style.display = d.flashBad ? "" : "none";   // only after the internal flash failed to mount
