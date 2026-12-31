@@ -28,13 +28,14 @@ static std::string slurp(const std::string &p) { std::ifstream f(dir + "/" + p, 
 static void spit(const std::string &p, const std::string &d) { std::ofstream f(dir + "/" + p, std::ios::binary); f << d; f.close(); chmod((dir + "/" + p).c_str(), 0666); }
 static std::string log_(int seed, size_t n) { std::string s = "ms,psi,rpm\n"; unsigned x = seed * 7919 + 13; while (s.size() < n) { x = x * 1103515245 + 12345; char b[40]; snprintf(b, sizeof b, "%u,%d.%02d,%u\n", (unsigned)s.size(), (int)(x >> 16) % 20, (x >> 8) % 100, 700 + (x >> 12) % 6000); s += b; } s.resize(n); return s; }
 static guard::Home car; static bool loopStuck = false; static std::vector<std::string> toasts;   // toasts: what the pod's screen said, in order
-static bool fracBad = false;
+static bool fracBad = false, isFull = false;
 // run the web task for up to secs, until done() says so
 template <class F> static bool go(double secs, F done) {
   uint32_t t0 = millis(), last = 0;
   while (millis() - t0 < secs * 1000) {
     if (!loopStuck) { home::fwStep(); if (millis() - last >= 50) { last = millis(); home::step(car); } }
-    { home::Screen s; std::string t = home::screen(s, millis()) ? std::string(s.main) + " / " + s.sub : "-";
+    { home::Screen s; std::string t = !home::screen(s, millis()) ? "-" : s.kind == home::K_DONE ? std::string(s.small) + " / " + s.big : s.kind == home::K_FAIL ? std::string(s.big) + " / " + s.note : std::string(s.big) + " " + s.small + " / " + s.note;
+      isFull = t != "-" && s.full;
       if (toasts.empty() || toasts.back() != t) { toasts.push_back(t); if (getenv("VERBOSE")) printf("        [screen] %s\n", t.c_str()); }
       if (s.frac > 1 || (t != "-" && s.frac < -1)) fracBad = true; }
     if (done()) return true;
@@ -73,8 +74,9 @@ int main(int ac, char **av) {
   bool all = true; for (int k = 1; k <= 6; k++) { char n[60]; snprintf(n, sizeof n, "Audi S5/logs/log_%04d.csv", k); if (slurp(n) != logx::files[k]) all = false; }
   expect(all, "all six are there, whole, the one being recorded too");
   go(0.1, never);
-  expect(toasted("JOINING HOME WI-FI / KEEP THE KEY ON") && toasted("SENDING LOGS 1 OF 6 / KEEP THE KEY ON") && toasted("SENDING LOGS 6 OF 6 / KEEP THE KEY ON"), "the screen says so all along: keep the key on");
+  expect(toasted("JOINING HOME WI-FI / KEEP THE KEY ON") && toasted("SENDING LOG 1 OF 6 / KEEP THE KEY ON") && toasted("SENDING LOG 6 OF 6 / KEEP THE KEY ON"), "the screen says so all along: keep the key on");
   expect(now_() == "LOGS SENT / OK TO TURN OFF", "...and then that it's OK to turn off");
+  expect(!isFull, "still rolling: a ring and a capsule, not the whole screen"); drive(0); go(0.2, never); expect(isFull, "parked: the whole screen"); car.speedFresh = false; go(0.3, never); expect(isFull, "a missing speed reading doesn't flip it"); drive(0);
   go(11, never); expect(now_() == "LOGS SENT / OK TO TURN OFF", "which stays up after a drive, while the current log is topped up");
   expect(logx::sent.size() == 5 && home::waiting == 0, "the finished ones are remembered, the current one isn't");
   expect(home::fwDone && !strcmp(home::fwMsg, "Up to date"), "no firmware there: up to date");
@@ -100,11 +102,12 @@ int main(int ac, char **av) {
   drive(0); go(12, [] { return Update.begins == 1 && Update.got.size() > 300000; });
   drive(12); go(2, never);
   expect(!Update.run && Update.ends == 0 && !home::readyVer && home::st == home::H_ON, "drives on in the middle: called off, nothing changes");
-  drive(0);
+  drive(0); go(12, [] { return Update.begins == 2; }); go(0.1, never); expect(isFull, "parked again: the whole screen");
+  home::tapped(); go(0.1, never); expect(now_() == "DOWNLOADING UPDATE 1.4.1 / KEEP THE KEY ON" && !isFull, "tapped: shrinks to the ring and capsule, and carries on");
   expect(go(12, [] { return home::readyVer == 10401; }) && Update.got == fw && Update.ends == 1, "parked: fetched whole and checked");
-  expect(prefs.getUInt("upver", 0) == 10401 && toasted("GETTING UPDATE 1.4.1 / KEEP THE KEY ON"), "ready for the next start");
+  expect(prefs.getUInt("upver", 0) == 10401 && toasted("DOWNLOADING UPDATE 1.4.1 / KEEP THE KEY ON"), "ready for the next start");
   go(1, never); expect(now_() == "UPDATE 1.4.1 READY / OK TO TURN OFF", "the screen: update ready, OK to turn off");
-  home::dismiss(); go(6, never); expect(now_() == "-", "tapped away: stays away");
+  home::tapped(); go(6, never); expect(now_() == "-", "tapped away: stays away");
   go(7, never); expect(Update.begins == 2, "not fetched again");
   spit("Audi S5/firmware/S5GaugePod_v1.4.2.bin", log_(5, 1500000)); home::fwDone = false;
   go(12, [] { return (bool)home::fwDone; });

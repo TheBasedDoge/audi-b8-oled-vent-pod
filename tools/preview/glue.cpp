@@ -137,14 +137,17 @@ void g_alert(int n, int big) {
   dat.alertBig = on && big && !w.quiet ? 1.0f : 0.0f; dat.alertPulse = 0;
 }
 
-// Home Wi-Fi's pill, in home_link.h's words: 0 none, 1 joining, 2 sending, 3 fetching, 4 checking, 5 all sent, 6 update ready, 7 failed, 8 looking
-void g_home(int n, float frac) {
-  static const struct { const char *main, *sub; int tone; } H[] = {
-    {nullptr, "", 0}, {"JOINING HOME WI-FI", "KEEP THE KEY ON", 0}, {"SENDING LOGS 2 OF 5", "KEEP THE KEY ON", 0},
-    {"GETTING UPDATE 1.4.2", "KEEP THE KEY ON", 0}, {"CHECKING UPDATE 1.4.2", "KEEP THE KEY ON", 0}, {"LOGS SENT", "OK TO TURN OFF", 1},
-    {"UPDATE 1.4.2 READY", "OK TO TURN OFF", 1}, {"SHARE NOT REACHED", "SEE THE PHONE PAGE", 2}, {"LOOKING FOR WI-FI", "KEEP THE KEY ON", 0}};
+// Home Wi-Fi: 0 none, 1 looking, 2 joining, 3 sending, 4 downloading, 5 all sent, 6 update ready, 7 failed, 8 park for the update.
+// full: as after a drive (the whole screen); else the ring and capsule
+void g_home(int n, float frac, int full) {
+  static const struct { uint8_t kind; const char *big, *small, *note; } H[] = {
+    {0, "", "", ""}, {HK_WIFI, "LOOKING", "FOR WI-FI", "KEEP THE KEY ON"}, {HK_WIFI, "JOINING", "HOME WI-FI", "KEEP THE KEY ON"},
+    {HK_UP, "SENDING", "LOG 2 OF 5", "KEEP THE KEY ON"}, {HK_DOWN, "DOWNLOADING", "UPDATE 1.4.3", "KEEP THE KEY ON"},
+    {HK_DONE, "OK TO TURN OFF", "LOGS SENT", ""}, {HK_DONE, "OK TO TURN OFF", "UPDATE 1.4.3 READY", ""},
+    {HK_FAIL, "SHARE NOT REACHED", "NOTHING IS LOST", "SEE THE PHONE PAGE"}, {HK_PARK, "UPDATE", "1.4.3 FOUND", "PARK TO GET IT"}};
   if (n < 0 || n > 8) n = 0;
-  dat.homeMain = H[n].main; dat.homeSub = H[n].sub; dat.homeTone = (uint8_t)H[n].tone; dat.homeFrac = n == 2 || n == 3 ? frac : -1;
+  dat.homeKind = H[n].kind; dat.homeBig = H[n].big; dat.homeSmall = H[n].small; dat.homeNote = H[n].note;
+  dat.homeFrac = n == 3 || n == 4 ? frac : -1; dat.homeFull = full != 0;
 }
 
 // Warm-up page: the readings, the time and miles since the engine started, the outside temperature,
@@ -164,11 +167,11 @@ void g_warm(float oil, float clt, float clu, float gbx, float dif, float secs, f
 static const SetDtc demoCodes[3] = {{0x0302, 0, 0}, {0x0171, 1, 0}, {0x0730, 0, 1}};
 // view: 0 the menu, 1 the codes, 2 the clear question, 3 cleared and checked, 4 cleared but one came back
 void g_settings(int view) {
-  dat.setView = (uint8_t)(view > 3 ? 3 : view); dat.setObd = "CONNECTED"; dat.setObdTone = 1; dat.setWarm = true; dat.setHome = dat.homeMain && !dat.homeTone ? "WORKING" : "SYNC NOW"; dat.setHomeTone = dat.homeMain && !dat.homeTone ? 0 : 1;
+  dat.setView = (uint8_t)(view > 3 ? 3 : view); dat.setObd = "CONNECTED"; dat.setObdTone = 1; dat.setWarm = true; { bool w = dat.homeKind && dat.homeKind < HK_DONE; dat.setHome = w ? "WORKING" : "SYNC NOW"; dat.setHomeTone = !w; }
   dat.setDtcN = 3; dat.setDtc = demoCodes; dat.setDtcState = 2; dat.setDtcMsg = "3 codes";
   if (view == 3) { dat.setDtcN = 0; dat.setDtcState = 5; dat.setDtcMsg = "cleared, checked: no codes"; }
   if (view == 4) { dat.setDtcN = 1; dat.setDtcState = 8; dat.setDtcMsg = "1 code came back"; }
-  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.4.1";
+  dat.setInfo = "WI-FI S5POD \302\267 FIRMWARE 1.4.2";
 }
 static uint16_t WFACE[W * H];
 static int wfaceKey = -1;

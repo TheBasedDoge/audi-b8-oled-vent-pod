@@ -108,10 +108,12 @@ struct Data {
   const char *alertText = ""; bool alertRed = false;
   const char *alertTitle = "", *alertValue = "", *alertUnit = "", *alertNote = "";
   float alertBig = 0, alertPulse = 0;                  // pop-up opacity; 0..1 pulse phase of its ring
-  // home Wi-Fi at work (home_link.h): a pill where the warning banner goes, which has priority (null = nothing on)
-  const char *homeMain = nullptr, *homeSub = "";       // "SENDING LOGS 2 OF 5", "KEEP THE KEY ON"
-  float homeFrac = -1;                                 // 0..1 = its progress bar
-  uint8_t homeTone = 0;                                // 0 working, 1 done, 2 failed
+  // home Wi-Fi at work (home_link.h). Full screen when you've just parked; else a ring round the edge and a
+  // capsule, at the top or (with a warning banner there) at the bottom
+  uint8_t homeKind = 0;                                // HK_ below, 0 = nothing on
+  const char *homeBig = "", *homeSmall = "", *homeNote = "";   // full screen: "SENDING", "LOG 2 OF 5", "KEEP THE KEY ON"
+  float homeFrac = -1;                                 // 0..1 = how far along
+  bool homeFull = false;
   // warm-up: oil temperature while it's below about 170 F (NOV = warm, or no reading)
   float coldOilF = NOV;
   // Warm-up page: the warm mark for oil, coolant, clutch oil, gearbox oil, diff (degF; null = page
@@ -805,25 +807,104 @@ static void gearChip(const Data &d, float x, float y, bool caption, bool tabUp =
   }
 }
 
-static bool homeShown(const Data &d) { return d.homeMain && *d.homeMain && !(d.alertText && *d.alertText); }
-static void homePill(const Data &d) {
-  const float y0 = 14, h = 70, w = 316, r = h / 2,      // ends where the warning banner does (y 84); the short line on top, where the glass is narrow
-              xl = C - w / 2 + r, xr = C + w / 2 - r;
-  Col c = d.homeTone == 1 ? kGreen : d.homeTone == 2 ? kAmber : kSilver;
-  rect(xl, y0, w - h, h, kBlack); disc(xl, y0 + r, r, kBlack); disc(xr, y0 + r, r, kBlack);
-  arc(r - 2.5f, r, 90, 270, c, 1, xl, y0 + r); arc(r - 2.5f, r, -90, 90, c, 1, xr, y0 + r);
-  rect(xl, y0, w - h, 2.5f, c); rect(xl, y0 + h - 2.5f, w - h, 2.5f, c);
-  text(textWidth(C24, d.homeMain, 1.0f) <= w - 44 ? C24 : C20, d.homeMain, C, y0 + 42, kWhite, 0, 1.0f);
-  text(C16, d.homeSub, C, y0 + 20, c, 0, 1.0f);
-  if (d.homeFrac >= 0) {
-    const float bw = 180;
-    rect(C - bw / 2, y0 + 59, bw, 4, hex(0x3a3f46));
-    rect(C - bw / 2, y0 + 59, bw * clampf(d.homeFrac, 0, 1), 4, kWhite);
+// Text along a circle round the middle, centred on angle mid (270 = the top), reading clockwise. Turning the
+// glyphs costs a few ms, so the pixels of the last one are kept when the pod gives it a buffer (arcBuf, PSRAM).
+static const int ARC_MAX = 7000;
+static uint32_t *arcBuf = nullptr;
+static void arcText(const GFont &f, const char *s, float r, float mid, Col c, float spacing) {
+  static uint32_t key = 0; static int n = 0;
+  uint32_t k = 2166136261u;
+  for (const char *q = s; *q; q++) k = (k ^ (uint8_t)*q) * 16777619u;
+  k = (k ^ (uint32_t)(r * 16)) * 16777619u; k = (k ^ (uint32_t)(mid * 16)) * 16777619u; k = (k ^ f.capH ^ (uint32_t)(spacing * 16) << 8) * 16777619u;
+  uint16_t c5 = pack(c);
+  if (arcBuf && k == key && n > 0) {
+    for (int i = 0; i < n; i++) blendI(arcBuf[i] & 511, (arcBuf[i] >> 9) & 511, c5, (int)(arcBuf[i] >> 18));
+    return;
+  }
+  key = k; n = 0; bool fits = arcBuf != nullptr;
+  float pen = -textWidth(f, s, spacing) / 2;
+  while (*s) {
+    const GGlyph *g = glyph(f, utf8(s));
+    if (!g) continue;
+    const float adv = g->adv64 / 64.0f, th = (mid + 90) * D2R + (pen + adv / 2) / r;
+    const float cs = cos_(th), sn = sin_(th), ox = C + r * sn, oy = C - r * cs;     // the glyph's middle; its top points outwards
+    const float hw = g->w / 2.0f + 3, hh = g->h / 2.0f + 5;
+    const int rad = ifloor(sqrt_(hw * hw + hh * hh)) + 1, x0 = ifloor(ox), y0 = ifloor(oy);
+    auto at = [&](int x, int y) -> int {
+      if (x < 0 || y < 0 || x >= g->w || y >= g->h) return 0;
+      uint32_t ni = g->off + (uint32_t)(y * g->w + x);
+      return (f.bmp[ni >> 1] >> ((ni & 1) ? 0 : 4)) & 15;
+    };
+    for (int y = y0 - rad; y <= y0 + rad; y++) for (int x = x0 - rad; x <= x0 + rad; x++) {
+      float dx = x + 0.5f - ox, dy = y + 0.5f - oy;
+      float u = dx * cs + dy * sn + adv / 2 - g->xo - 0.5f, v = -dx * sn + dy * cs - f.capH / 2.0f - g->yo - 0.5f;
+      if (u <= -1 || v <= -1 || u >= g->w || v >= g->h || x < 0 || y < 0 || x >= W || y >= H) continue;
+      int iu = ifloor(u), iv = ifloor(v); float a = u - iu, b = v - iv;
+      int cov = a256(((at(iu, iv) * (1 - a) + at(iu + 1, iv) * a) * (1 - b) + (at(iu, iv + 1) * (1 - a) + at(iu + 1, iv + 1) * a) * b) / 15.0f);
+      if (cov < 6) continue;
+      blendI(x, y, c5, cov);
+      if (fits) { if (n < ARC_MAX) arcBuf[n++] = (uint32_t)x | (uint32_t)y << 9 | (uint32_t)cov << 18; else { fits = false; n = 0; } }
+    }
+    pen += adv + spacing;
   }
 }
 
+// ---------------------------------------------------------------- home Wi-Fi: what it's doing, and when the car can be turned off
+enum { HK_NONE, HK_WIFI, HK_UP, HK_DOWN, HK_PARK, HK_DONE, HK_FAIL };
+static bool bannerOn(const Data &d) { return d.alertText && *d.alertText; }
+static bool homeFullOn(const Data &d) { return d.homeKind && d.homeFull && !bannerOn(d); }
+static bool homeShown(const Data &d) { return d.homeKind && !(bannerOn(d) && d.alertBig > 0.01f); }     // (not under the big pop-up)
+static bool homeAtTop(const Data &d) { return d.homeKind && !d.homeFull && !bannerOn(d); }
+static void homeIcon(int kind, float x, float y, float k, Col c) {
+  auto line = [&](float x0, float y0, float x1, float y1) {           // a round-ended stroke
+    float dx = x1 - x0, dy = y1 - y0; int n = (int)(sqrt_(dx * dx + dy * dy) / 1.5f) + 1;
+    for (int i = 0; i <= n; i++) disc(x + x0 + dx * i / n, y + y0 + dy * i / n, 1.7f * k, c);
+  };
+  if (kind == HK_WIFI) {
+    disc(x, y + 7 * k, 2.2f * k, c);
+    for (int i = 1; i <= 2; i++) arc((6.5f * i - 1.3f) * k, (6.5f * i + 1.3f) * k, 225, 315, c, 1, x, y + 7 * k);
+  } else if (kind == HK_UP || kind == HK_DOWN || kind == HK_PARK) {
+    float s = kind == HK_UP ? -1 : 1;
+    line(0, -8 * k * s, 0, 8 * k * s); line(-6 * k, 2 * k * s, 0, 8 * k * s); line(6 * k, 2 * k * s, 0, 8 * k * s);
+  } else if (kind == HK_DONE) { line(-7 * k, 0, -2 * k, 5 * k); line(-2 * k, 5 * k, 7 * k, -5 * k); }
+  else { line(0, -8 * k, 0, 2 * k); disc(x, y + 8 * k, 2 * k, c); }
+}
+static void homeRing(const Data &d, float r0, float r1) {
+  if (d.homeKind >= HK_DONE) { arc(r0, r1, 0, 360, d.homeKind == HK_DONE ? kGreen : kAmber); return; }
+  arc(r0, r1, 0, 360, hex(0x24272c));
+  if (d.homeFrac > 0.002f) arc(r0, r1, -90, -90 + 360 * minf(d.homeFrac, 1), kWhite);
+}
+static void homeFullScreen(const Data &d) {
+  disc(C, C, 234, kBlack);
+  homeRing(d, 206, 222);
+  Col c = d.homeKind == HK_DONE ? kGreen : d.homeKind == HK_FAIL ? kAmber : kWhite;
+  homeIcon(d.homeKind, C, C - 112, d.homeKind == HK_DONE ? 3.0f : 2.4f, c);
+  if (d.homeKind == HK_DONE) {
+    text(C44, "OK TO", C, C - 34, kWhite, 0, 1); text(C44, "TURN OFF", C, C + 16, kWhite, 0, 1);
+    text(C24, d.homeSmall, C, C + 78, kGreen, 0, 1);
+  } else if (d.homeKind == HK_FAIL) {
+    text(C28, d.homeBig, C, C - 26, kWhite, 0, 1);
+    text(C24, d.homeSmall, C, C + 22, kSilver, 0, 1); text(C20, d.homeNote, C, C + 66, kGrey, 0, 1);
+  } else {
+    text(C44, d.homeBig, C, C - 40, kWhite, 0, 1); text(C28, d.homeSmall, C, C + 10, kSilver, 0, 1);
+    text(C28, d.homeNote, C, C + 72, kAmber, 0, 1);
+  }
+  text(C16, "TAP TO HIDE", C, C + 128, kDim, 0, 1);
+}
+static void homeCapsule(const Data &d) {
+  homeRing(d, 222, 232);
+  const char *t = d.homeKind == HK_DONE ? "OK TO TURN OFF" : d.homeKind == HK_FAIL ? "LOGS NOT SENT" : d.homeKind == HK_PARK ? "PARK TO UPDATE" : "KEEP KEY ON";
+  Col c = d.homeKind == HK_DONE ? kGreen : d.homeKind == HK_FAIL ? kAmber : kSilver;
+  const float y = bannerOn(d) ? C + 177 : C - 177, h = 44, w = textWidth(C20, t, 1) + 72;
+  auto pill = [&](float pw, float ph, Col pc) { float r = ph / 2; rect(C - pw / 2 + r, y - r, pw - ph, ph, pc); disc(C - pw / 2 + r, y, r, pc); disc(C + pw / 2 - r, y, r, pc); };
+  pill(w + 5, h + 5, c); pill(w, h, d.homeKind == HK_DONE ? hex(0x0c2a19) : kBlack);
+  homeIcon(d.homeKind, C - w / 2 + 27, y, 1, d.homeKind == HK_DONE ? kGreen : kAmber);
+  text(C20, t, C + 15, y, kWhite, 0, 1);
+}
+
 static void overlays(const Data &d, int page) {
-  if (homeShown(d)) homePill(d);
+  if (homeFullOn(d)) homeFullScreen(d);
+  else if (homeShown(d)) homeCapsule(d);
   if (d.dotsA > 0 && page < P_CYCLE)
     for (int i = 0; i < P_CYCLE; i++) {
       const float step = P_CYCLE > 8 ? 13.0f : 18.0f;
@@ -860,12 +941,12 @@ static void overlays(const Data &d, int page) {
     if (d.alertNote && *d.alertNote) text(C24, d.alertNote, C, hasVal ? C + 80 : C + 32, ink, 0, 1.2f, a);
     return;
   }
-  // the banner: a solid pill across the top, on every page while the warning lasts
-  const float y0 = 24, h = 60, w = 320;
-  rect(C - w / 2 + h / 2, y0, w - h, h, c);
-  disc(C - w / 2 + h / 2, y0 + h / 2, h / 2, c); disc(C + w / 2 - h / 2, y0 + h / 2, h / 2, c);
-  const GFont &F = textWidth(C28, d.alertText, 1.0f) <= w - 40 ? C28 : textWidth(C24, d.alertText, 1.0f) <= w - 30 ? C24 : C20;
-  text(F, d.alertText, C, y0 + h / 2, ink, 0, 1.0f);
+  // the banner: a band that follows the top edge, its text curved with it, on every page while the warning lasts
+  const GFont &F = textWidth(C24, d.alertText, 1.5f) <= 400 ? C24 : C20;
+  const float R0 = 187, R1 = 222, RM = (R0 + R1) / 2, half = (textWidth(F, d.alertText, 1.5f) / 2 + 9) / RM / D2R;
+  arc(R0, R1, 270 - half, 270 + half, c);
+  { Pt a = polar(270 - half, RM), b = polar(270 + half, RM); disc(a.x, a.y, (R1 - R0) / 2, c); disc(b.x, b.y, (R1 - R0) / 2, c); }
+  arcText(F, d.alertText, RM, 270, ink, 1.5f);
 }
 
 // ================================================================ BOOST
@@ -1168,7 +1249,7 @@ static void overviewDynamic(const Cfg &k, const Data &d) {
   }
   { float pn = has(d.peakNeedle) ? d.peakNeedle : d.peak;
     if (k.telltale && (has(d.peakNeedle) || pn > 0.2f) && pn > d.boost + 0.1f) tick(ovBoostDeg(k, pn), O_R0 - 6, 218, 3.0f, kRed); }
-  bool banner = (d.alertText && *d.alertText && d.alertBig <= 0.01f) || homeShown(d);    // a banner sits over the top: move down
+  bool banner = homeAtTop(d);                          // home Wi-Fi's capsule sits over the top: move down (the warning banner stays clear of it)
   text(L70, boostStr(s, d.boostText), C, banner ? C - 108 : C - 132, d.boostText >= k.redPsi ? kRed : kWhite);
   statusAt(d, C, C - 92, 1.0f);
   const float vals[4] = {d.iatF, d.oilF, d.cltF, d.clutchF};
@@ -1515,7 +1596,7 @@ static void setUpper(char *o, const char *i, int n) {
 }
 static void settingsStatic(const Cfg &) { face(); }
 static void settingsMenu(const Data &d) {
-  if (!homeShown(d)) label(C24, "SETTINGS", C, C - 157, kLabel);
+  if (!homeAtTop(d)) label(C24, "SETTINGS", C, C - 157, kLabel);
   const char *names[SR_N] = {"OBD", "TROUBLE CODES", "HOME WI-FI", "WARM UP PAGE"};
   char n[8];
   const char *vals[SR_N] = {d.setObd, "", d.setHome, d.setWarm ? "ON" : "OFF"};

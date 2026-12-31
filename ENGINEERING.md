@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.4.1 (2026-12-31). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.4.2 (2026-12-31). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -582,7 +582,7 @@ From 1.4.0. Parked at home, the pod joins the house Wi-Fi next to its own, copie
 
 **What it does, in order:** the newest log, a look for firmware, every other log not sent yet, and then the log being recorded topped up every 5 s until the key is off, because the pod loses power with it. What's left of a drive goes at the next start at home. Any other time it lets go of the network when there's nothing left to do.
 
-- **On the pod's screen** (from 1.4.1): a pill at the top of every page, where the warning banner goes (a warning takes its place). `KEEP THE KEY ON` over `JOINING HOME WI-FI`, `SENDING LOGS 2 OF 5` or `GETTING UPDATE 1.4.2`, with a progress bar, and then a green `OK TO TURN OFF` over `LOGS SENT` or `UPDATE 1.4.2 READY`. After a drive that stays until you drive off or tap it; after a start at home it goes after 10 s. If something fails it says what in amber for 15 s, once; later tries by itself keep quiet unless they work. Turning the key off early loses nothing: the rest goes next time.
+- **On the pod's screen** (reworked in 1.4.2). *Parked after a drive:* the whole screen, a progress ring with `SENDING LOG 2 OF 5` or `DOWNLOADING UPDATE 1.4.3` and `KEEP THE KEY ON`, then a green ring with `OK TO TURN OFF`. It stays until a tap or until you drive off; a tap while it's still working shrinks it to the other form. *Started at home, still rolling, or tapped away:* the ring runs round the edge of whatever page is on, with a small capsule at the top (`KEEP KEY ON`, `OK TO TURN OFF` for 10 s). With a warning banner up the capsule moves to the bottom, so heat soak at the end of a drive doesn't hide it. If something fails it says what in amber for 15 s, once; later tries by itself keep quiet unless they work. Turning the key off early loses nothing: the rest goes next time.
 - **Without waiting:** Settings on the pod (swipe up) → *Home Wi-Fi*: `SYNC NOW`, or *Try it now* on the phone page. Both also look for firmware again.
 - **When it looks:** at 25 km/h or less, soon after slowing down and then every 30 s; one quick look on the router's last channel, all channels now and then. It lets go over 40 km/h. Not while the pod's own page is in use (joining moves the pod's network to the router's channel, which drops the phone for a moment), nor during an update, a scan or the damper test, nor with under 34 KB of internal RAM free.
 - **Sending** starts where the copy on the share ends, after checking its last 512 bytes against the pod's, so an interrupted log carries on. A different drive with the same number (the pod's storage was formatted) gets its own name, `log_0007_2.csv`. Nothing on the share is ever deleted. Logs already sent are remembered (`/ffat/sent.bin`), so they can be moved elsewhere; another folder in the settings sends everything again.
@@ -739,6 +739,11 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.4.2 (2026-12-31)
+
+- Home Wi-Fi has the whole screen when you've just parked, and a ring round the edge with a small capsule otherwise, in place of the pill whose corners the round glass cut off.
+- The warning banner follows the top edge of the glass, its text curved with it (`arcText()`), and no longer covers part of the page's readings.
 
 ### 1.4.1 (2026-12-31)
 

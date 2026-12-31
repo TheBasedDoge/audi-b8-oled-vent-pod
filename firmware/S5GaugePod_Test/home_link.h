@@ -262,34 +262,42 @@ static void takeSettings() {
 }
 static bool filledIn() { static share::Cfg t; return S.homeSsid[0] && share::parsePath(S.sharePath, t); }
 
-// For the pod's screen: false = nothing to say. frac < 0 = no progress bar; tone 0 working, 1 done, 2 failed.
-struct Screen { char main[32]; const char *sub; float frac; uint8_t tone; };
+// For the pod's screen: false = nothing to say. kind: gauge_render.h's HK_ values; frac < 0 = no progress to show.
+// full: the whole screen, once you've parked after a drive, until it's tapped away.
+enum Kind : uint8_t { K_NONE, K_WIFI, K_UP, K_DOWN, K_PARK, K_DONE, K_FAIL };
+struct Screen { uint8_t kind; char big[24], small[28]; const char *note; float frac; bool full; };
+static volatile bool hidden = false, still = false;
 static bool screen(Screen &s, uint32_t now) {
   const uint8_t p = ph; const int32_t age = (int32_t)(now - phAt);
   if (driving) return false;
-  s.sub = "KEEP THE KEY ON"; s.frac = -1; s.tone = 0;
+  s.kind = K_WIFI; s.note = "KEEP THE KEY ON"; s.frac = -1; s.full = arrived && still && !hidden;
+  auto say2 = [&s](const char *b, const char *m) { snprintf(s.big, sizeof(s.big), "%s", b); snprintf(s.small, sizeof(s.small), "%s", m); };
   switch (p) {
-    case PH_LOOK: snprintf(s.main, sizeof(s.main), "LOOKING FOR WI-FI"); return true;
-    case PH_JOIN: snprintf(s.main, sizeof(s.main), "JOINING HOME WI-FI"); return true;
+    case PH_LOOK: say2("LOOKING", "FOR WI-FI"); return true;
+    case PH_JOIN: say2("JOINING", "HOME WI-FI"); return true;
     case PH_LOGS: {
-      if (logN > 1) snprintf(s.main, sizeof(s.main), "SENDING LOGS %d OF %d", (int)logI, (int)logN);
-      else snprintf(s.main, sizeof(s.main), "SENDING LOG");
+      s.kind = K_UP; say2("SENDING", "1 LOG");
+      if (logN > 1) snprintf(s.small, sizeof(s.small), "LOG %d OF %d", (int)logI, (int)logN);
       float f = allSize ? (float)(allPast + nowDone) / allSize : 0;
       s.frac = f > 1 ? 1 : f;
       return true;
     }
-    case PH_FWWAIT: snprintf(s.main, sizeof(s.main), "UPDATE %s FOUND", phVer); s.sub = "PARK TO GET IT"; return true;
-    case PH_FW:     snprintf(s.main, sizeof(s.main), "GETTING UPDATE %s", phVer); s.frac = fwPct < 0 ? 0 : fwPct / 100.0f; return true;
-    case PH_CHECK:  snprintf(s.main, sizeof(s.main), "CHECKING UPDATE %s", phVer); return true;
+    case PH_FWWAIT: s.kind = K_PARK; say2("UPDATE", ""); snprintf(s.small, sizeof(s.small), "%s FOUND", phVer); s.note = "PARK TO GET IT"; return true;
+    case PH_FW:     s.kind = K_DOWN; say2("DOWNLOADING", ""); snprintf(s.small, sizeof(s.small), "UPDATE %s", phVer); s.frac = fwPct < 0 ? 0 : fwPct / 100.0f; return true;
+    case PH_CHECK:  s.kind = K_DOWN; say2("CHECKING", ""); snprintf(s.small, sizeof(s.small), "UPDATE %s", phVer); s.frac = 1; return true;
     case PH_DONE:                                            // until you drive off if you've just arrived, else 10 s
-      if (!arrived && age > 10000) return false;
-      if (uint32_t v = readyVer) snprintf(s.main, sizeof(s.main), "UPDATE %u.%u.%u READY", (unsigned)(v / 10000), (unsigned)(v / 100 % 100), (unsigned)(v % 100)); else snprintf(s.main, sizeof(s.main), "LOGS SENT");
-      s.sub = "OK TO TURN OFF"; s.tone = 1; return true;
+      if ((!arrived || hidden) && age > 10000) return false;
+      s.kind = K_DONE; say2("OK TO TURN OFF", "LOGS SENT"); s.note = "";
+      if (uint32_t v = readyVer) snprintf(s.small, sizeof(s.small), "UPDATE %u.%u.%u READY", (unsigned)(v / 10000 % 100), (unsigned)(v / 100 % 100), (unsigned)(v % 100));
+      return true;
     case PH_FAIL:
       if (age > 15000) return false;
-      snprintf(s.main, sizeof(s.main), "%s", failText); s.sub = "SEE THE PHONE PAGE"; s.tone = 2; return true;
+      s.kind = K_FAIL; say2(failText, "NOTHING IS LOST"); s.note = "SEE THE PHONE PAGE"; return true;
   }
   return false;
+}
+static void tapped() {                                       // tapped away: done or failed goes, work in progress shrinks to the ring
+  if (ph == PH_DONE || ph == PH_FAIL) phase(PH_NONE); else hidden = true;
 }
 // "Sync now" on the pod's Settings page, "Try it now" on the phone page: look for the network straight away, send
 // what isn't there and look for firmware again. Nothing if it's at it already. (Both check it's set up first.)
@@ -297,7 +305,6 @@ static void tryNow() {
   if (phaseBusy()) return;
   phase(PH_LOOK); askNow = true; changed = true;
 }
-static void dismiss() { if (ph == PH_DONE || ph == PH_FAIL) phase(PH_NONE); }   // tapped away
 
 // in: the car and the pod right now (web_ui.h fills it in). Every 50 ms.
 static void step(guard::Home h) {
@@ -306,7 +313,8 @@ static void step(guard::Home h) {
   const uint32_t now = millis();
   if (chan < 0) { chan = prefs.getUChar("hchan", 0); if (chan > 13) chan = 0; }   // the router's channel last time
   parkedNow = guard::parked(h.speedFresh, h.kmh, h.obd) == guard::PARKED_OK;
-  if (h.speedFresh && h.kmh > guard::HOME_GONE_KMH) { arrived = true; failShown = false; }
+  if (h.speedFresh && h.kmh > guard::HOME_GONE_KMH) { arrived = true; failShown = false; hidden = false; }
+  if (parkedNow) still = true; else if (h.speedFresh && h.kmh > 5) still = false;   // (a missing speed reading changes nothing)
   if ((ph == PH_DONE || ph == PH_FAIL) && h.speedFresh && h.kmh > guard::HOME_SLOW_KMH) phase(PH_NONE);   // off again
   driving = h.speedFresh && h.kmh > guard::HOME_SLOW_KMH;
   if (askNow) failShown = false;

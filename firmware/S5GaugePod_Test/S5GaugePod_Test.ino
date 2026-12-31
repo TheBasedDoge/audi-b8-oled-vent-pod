@@ -827,6 +827,7 @@ static void openCodes() {
 }
 static void homeSync();                        // home Wi-Fi, further down (with web_ui.h)
 static void homeShow(gr::Data &d, uint32_t now);
+static uint8_t homeUp = 0; static bool homeCovers = false;   // what homeShow() put on the screen: its kind, and whether it covers the page
 // (type, x, y rather than a TouchEv: the Arduino build puts its prototype above that struct)
 static void settingsTouch(uint8_t type, int x, int y) {
   struct { uint8_t type; int x, y; } ev = {type, x, y};
@@ -1494,7 +1495,8 @@ static void renderFrame(uint32_t now) {
   // Under the big warning pop-up the page is dimmed to a shadow: its values don't redraw the frame
   // (each redraw of the pop-up is a full-screen frame). The pop-up itself and the page change do.
   const bool popUp = d.alertBig > 0.01f;
-  const bool live = page != gr::P_PULL && !popUp;
+  const bool homeFull = gr::homeFullOn(d);           // home Wi-Fi's full screen covers the page the same way
+  const bool live = page != gr::P_PULL && !popUp && !homeFull;
   if (live) mix(fv, sizeof(fv));
   if (live && d.gearPeak) mix(d.gearPeak, 7 * sizeof(float));
   if (live && d.gTrailN) mix(d.gTrail + 2 * (d.gTrailN - 1), 2 * sizeof(float));
@@ -1505,6 +1507,9 @@ static void renderFrame(uint32_t now) {
     if (d.alertTitle) mix(d.alertTitle, strlen(d.alertTitle));
     if (d.alertValue) mix(d.alertValue, strlen(d.alertValue));
     if (d.alertNote) mix(d.alertNote, strlen(d.alertNote));
+  } else if (homeFull) {
+    int pv[] = {page, t, shiftIdx};
+    mix(pv, sizeof(pv));
   } else {
     int iv[] = {page, t, shiftIdx, d.obd, d.statusWarn, d.sysAlert, d.gear, d.trans, d.driveMode, d.gCal, d.runState, d.gTrailN,
                 d.onBoost, d.alertRed, d.knockCyl, gWatch.pullsDone, d.runObd, d.epb, d.staged,
@@ -1515,7 +1520,11 @@ static void renderFrame(uint32_t now) {
     if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
   }
   if (d.toastA > 0) mix(d.toast, strlen(d.toast));
-  if (gr::homeShown(d)) { mix(d.homeMain, strlen(d.homeMain)); mix(&d.homeFrac, sizeof(float)); mix(&d.homeTone, 1); }
+  if (gr::homeShown(d)) {                            // home Wi-Fi: full screen, or the ring and capsule
+    int hv[] = {d.homeKind, homeFull, (int)lroundf(d.homeFrac * 180)};
+    mix(hv, sizeof(hv));
+    if (homeFull) { mix(d.homeBig, strlen(d.homeBig)); mix(d.homeSmall, strlen(d.homeSmall)); }
+  }
   if (page == gr::P_SETTINGS) {                      // Settings: its view, the OBD row, the codes
     int sv[] = {d.setView, d.setObdTone, (int)strlen(d.setObd), d.setWarm, d.setHomeTone, (int)strlen(d.setHome), d.setDtcN, d.setDtcState, (int)obd::dtcSeq};
     mix(sv, sizeof(sv));
@@ -1712,9 +1721,10 @@ static void buildFaces() {
 static void homeShow(gr::Data &d, uint32_t now) {       // what it's doing, and when the car can be turned off
   static home::Screen hs;
   if (now >= readyAt && !web::updating && home::screen(hs, now)) {
-    d.homeMain = hs.main; d.homeSub = hs.sub; d.homeTone = hs.tone;
-    d.homeFrac = hs.frac < 0 ? -1 : roundf(hs.frac * 90) / 90;                    // the bar moves 2 px at a time
+    d.homeKind = hs.kind; d.homeBig = hs.big; d.homeSmall = hs.small; d.homeNote = hs.note; d.homeFull = hs.full;
+    d.homeFrac = hs.frac < 0 ? -1 : roundf(hs.frac * 180) / 180;                  // the ring moves 2 degrees at a time
   }
+  homeUp = d.homeKind; homeCovers = d.homeKind && d.homeFull && alertOn < 0;      // for a tap
   if (!home::isSetUp) { d.setHome = "SET UP"; d.setHomeTone = 0; }                 // the Settings row
   else if (home::phaseBusy()) { d.setHome = "WORKING"; d.setHomeTone = 0; }
   else { d.setHome = "SYNC NOW"; d.setHomeTone = 1; }
@@ -1884,6 +1894,7 @@ void setup() {
 
   // --- The charcoal dial every day page sits on takes most of a second to compute, so the
   //     other core starts on it now, while this one sets up the sensors and shows the badge
+  gr::arcBuf = (uint32_t *)ps_malloc(gr::ARC_MAX * 4);     // the curved banner's pixels, kept between frames
   faceBaseBuf = (uint16_t *)ps_malloc(LCD_W * LCD_H * 2);
   if (faceBaseBuf) xTaskCreatePinnedToCore([](void *) {
       uint32_t t = millis();
@@ -2095,6 +2106,7 @@ void loop() {
   TouchEv ev;
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
     // (a big warning pop-up covers Settings too: then a tap is for the warning, not for a button under it)
+    if (homeCovers) { home::tapped(); homeCovers = false; if (ev.type != 3 && ev.type != 4 && ev.type != 6) continue; }   // home Wi-Fi's full screen: any touch puts it away (a swipe also does what it does)
     bool popUp = alertOn >= 0 && (int32_t)(millis() - alertPopAt) < ALERT_POP_MS && (ev.type == 1 || ev.type == 5);
     if (page == gr::P_SETTINGS && ev.type == 6 && alertOn == watch::A_MIL) {   // the check engine message over Settings: to the codes from here too
       alertAck[alertOn] = true; alertAckSev[alertOn] = gWatch.a[alertOn].sev; alertOn = -1;
@@ -2120,7 +2132,7 @@ void loop() {
       if (alertFrom >= 0 && autoPaged) setPage(alertFrom, false);
       alertFrom = -1; alertOn = -1;
     }
-    else if (ev.type == 1 && ev.y < 90 && (home::ph == home::PH_DONE || home::ph == home::PH_FAIL)) home::dismiss();   // a tap on "OK TO TURN OFF"
+    else if (ev.type == 1 && ev.y < 90 && homeUp >= gr::HK_DONE) home::tapped();   // a tap on the "OK TO TURN OFF" capsule
     else if (ev.type == 1) {                        // a quick tap only swaps the System items (nothing to lose)
       if (page == gr::P_SYSTEM && gr::systemTap(sysOrder, ev.x, ev.y, sysAlertNow)) {
         prefs.putBytes("sys", sysOrder, sizeof(sysOrder));     // tapped item is now the big one
