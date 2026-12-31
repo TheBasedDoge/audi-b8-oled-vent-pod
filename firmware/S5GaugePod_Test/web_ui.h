@@ -909,7 +909,7 @@ static void hHomeGet() {
 static void hHomePost() {
   if (server.arg("do") == "now") {
     if (!S.homeOn || !home::filledIn()) { sendJson("{\"ok\":false,\"error\":\"Fill in the network and the shared folder, switch it on and save first.\"}"); return; }
-    home::changed = true; home::askNow = true;   // from the top: also looks for firmware again
+    home::tryNow();
     sendJson("{\"ok\":true}"); return;
   }
   auto txt = [](const char *a) { String v = server.arg(a); v.trim(); return v; };

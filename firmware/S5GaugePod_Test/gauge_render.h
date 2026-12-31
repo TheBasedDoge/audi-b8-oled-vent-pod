@@ -108,6 +108,10 @@ struct Data {
   const char *alertText = ""; bool alertRed = false;
   const char *alertTitle = "", *alertValue = "", *alertUnit = "", *alertNote = "";
   float alertBig = 0, alertPulse = 0;                  // pop-up opacity; 0..1 pulse phase of its ring
+  // home Wi-Fi at work (home_link.h): a pill where the warning banner goes, which has priority (null = nothing on)
+  const char *homeMain = nullptr, *homeSub = "";       // "SENDING LOGS 2 OF 5", "KEEP THE KEY ON"
+  float homeFrac = -1;                                 // 0..1 = its progress bar
+  uint8_t homeTone = 0;                                // 0 working, 1 done, 2 failed
   // warm-up: oil temperature while it's below about 170 F (NOV = warm, or no reading)
   float coldOilF = NOV;
   // Warm-up page: the warm mark for oil, coolant, clutch oil, gearbox oil, diff (degF; null = page
@@ -120,6 +124,8 @@ struct Data {
   const char *setObd = "";             // the OBD row's value
   uint8_t setObdTone = 0;              // 0 grey, 1 green (connected), 2 amber (released)
   uint8_t setDtcGap = 0;               // not answered in the last read: 1 the gearbox, 2 the engine's pending codes
+  const char *setHome = "";            // the home Wi-Fi row's value: SYNC NOW, WORKING, SET UP
+  uint8_t setHomeTone = 0;             // 0 grey, 1 green (tap to start)
   bool setWarm = true;                 // Warm-up page on a cold start
   int8_t setDtcN = -1;                 // codes read (-1 = not read yet)
   const struct SetDtc *setDtc = nullptr;
@@ -799,7 +805,25 @@ static void gearChip(const Data &d, float x, float y, bool caption, bool tabUp =
   }
 }
 
+static bool homeShown(const Data &d) { return d.homeMain && *d.homeMain && !(d.alertText && *d.alertText); }
+static void homePill(const Data &d) {
+  const float y0 = 14, h = 70, w = 316, r = h / 2,      // ends where the warning banner does (y 84); the short line on top, where the glass is narrow
+              xl = C - w / 2 + r, xr = C + w / 2 - r;
+  Col c = d.homeTone == 1 ? kGreen : d.homeTone == 2 ? kAmber : kSilver;
+  rect(xl, y0, w - h, h, kBlack); disc(xl, y0 + r, r, kBlack); disc(xr, y0 + r, r, kBlack);
+  arc(r - 2.5f, r, 90, 270, c, 1, xl, y0 + r); arc(r - 2.5f, r, -90, 90, c, 1, xr, y0 + r);
+  rect(xl, y0, w - h, 2.5f, c); rect(xl, y0 + h - 2.5f, w - h, 2.5f, c);
+  text(textWidth(C24, d.homeMain, 1.0f) <= w - 44 ? C24 : C20, d.homeMain, C, y0 + 42, kWhite, 0, 1.0f);
+  text(C16, d.homeSub, C, y0 + 20, c, 0, 1.0f);
+  if (d.homeFrac >= 0) {
+    const float bw = 180;
+    rect(C - bw / 2, y0 + 59, bw, 4, hex(0x3a3f46));
+    rect(C - bw / 2, y0 + 59, bw * clampf(d.homeFrac, 0, 1), 4, kWhite);
+  }
+}
+
 static void overlays(const Data &d, int page) {
+  if (homeShown(d)) homePill(d);
   if (d.dotsA > 0 && page < P_CYCLE)
     for (int i = 0; i < P_CYCLE; i++) {
       const float step = P_CYCLE > 8 ? 13.0f : 18.0f;
@@ -1144,7 +1168,7 @@ static void overviewDynamic(const Cfg &k, const Data &d) {
   }
   { float pn = has(d.peakNeedle) ? d.peakNeedle : d.peak;
     if (k.telltale && (has(d.peakNeedle) || pn > 0.2f) && pn > d.boost + 0.1f) tick(ovBoostDeg(k, pn), O_R0 - 6, 218, 3.0f, kRed); }
-  bool banner = d.alertText && *d.alertText && d.alertBig <= 0.01f;    // the warning banner sits over the top: move down
+  bool banner = (d.alertText && *d.alertText && d.alertBig <= 0.01f) || homeShown(d);    // a banner sits over the top: move down
   text(L70, boostStr(s, d.boostText), C, banner ? C - 108 : C - 132, d.boostText >= k.redPsi ? kRed : kWhite);
   statusAt(d, C, C - 92, 1.0f);
   const float vals[4] = {d.iatF, d.oilF, d.cltF, d.clutchF};
@@ -1444,8 +1468,8 @@ static void heatDynamic(const Cfg &, const Data &d) {
 }
 
 // ================================================================ SETTINGS
-// Opened by swiping up from any page, closed by swiping down. The menu: three rows to tap (the OBD
-// link, the trouble codes, the Warm-up page on a cold start), each as wide as the circle at its height,
+// Opened by swiping up from any page, closed by swiping down. The menu: four rows to tap (the OBD
+// link, the trouble codes, home Wi-Fi "sync now", the Warm-up page on a cold start), each as wide as the circle at its height,
 // and a footer with the Wi-Fi name and the firmware. The codes view lists the engine's and gearbox's
 // trouble codes with a short name for the common ones, READ AGAIN and CLEAR CODES. CLEAR CODES asks
 // first (view 2), then shows the clear and the check read after it (view 3).
@@ -1455,7 +1479,8 @@ struct SetDtc { uint16_t raw; uint8_t kind, ecu; };   // kind 0 stored, 1 pendin
 // 9 cleared but the check got no answer, 10 one module refused and codes are left, 11 no answer at all
 static const int SET_DTC_SHOW = 3;
 static inline bool setBusy(uint8_t st) { return st == 1 || st == 4 || st == 7; }
-static const float SR_Y[3] = {C - 84, C - 10, C + 64}, SR_H = 62;
+static const int   SR_N = 4;
+static const float SR_Y[SR_N] = {C - 106, C - 42, C + 22, C + 86}, SR_H = 58;
 static inline float srHalf(int i) {
   float dy = fabs_(SR_Y[i] - C) + SR_H / 2;
   return sqrt_(212 * 212 - dy * dy) - 8;
@@ -1471,7 +1496,7 @@ static void stroke(float x0, float y0, float x1, float y1, float r, Col c) {
 }
 // which menu row is at x, y (-1 none)
 static int settingsRow(int x, int y) {
-  for (int i = 0; i < 3; i++) if (fabs_(y - SR_Y[i]) <= SR_H / 2 + 4 && fabs_(x - C) <= srHalf(i)) return i;
+  for (int i = 0; i < SR_N; i++) if (fabs_(y - SR_Y[i]) <= SR_H / 2 + 3 && fabs_(x - C) <= srHalf(i)) return i;
   return -1;
 }
 // the buttons along the bottom: 0 left (READ AGAIN / CANCEL), 1 right (CLEAR CODES / CLEAR), 2 the result's OK (-1 none)
@@ -1490,23 +1515,23 @@ static void setUpper(char *o, const char *i, int n) {
 }
 static void settingsStatic(const Cfg &) { face(); }
 static void settingsMenu(const Data &d) {
-  label(C24, "SETTINGS", C, C - 152, kLabel);
-  const char *names[3] = {"OBD", "TROUBLE CODES", "WARM UP PAGE"};
+  if (!homeShown(d)) label(C24, "SETTINGS", C, C - 157, kLabel);
+  const char *names[SR_N] = {"OBD", "TROUBLE CODES", "HOME WI-FI", "WARM UP PAGE"};
   char n[8];
-  const char *vals[3] = {d.setObd, "", d.setWarm ? "ON" : "OFF"};
-  Col cols[3] = {d.setObdTone == 1 ? kGreen : d.setObdTone == 2 ? kAmber : kGrey, kGrey, d.setWarm ? kGreen : kGrey};
+  const char *vals[SR_N] = {d.setObd, "", d.setHome, d.setWarm ? "ON" : "OFF"};
+  Col cols[SR_N] = {d.setObdTone == 1 ? kGreen : d.setObdTone == 2 ? kAmber : kGrey, kGrey, d.setHomeTone ? kGreen : kGrey, d.setWarm ? kGreen : kGrey};
   if (setBusy(d.setDtcState)) vals[1] = "...";
   else if (d.setDtcN < 0) vals[1] = "READ";
   else if (d.setDtcN == 0) { vals[1] = "NONE"; cols[1] = d.setDtcGap ? kGrey : kGreen; }
   else { fmt(n, (float)d.setDtcN, 0); vals[1] = n; cols[1] = kAmber; }
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < SR_N; i++) {
     float h = srHalf(i), y = SR_Y[i];
     frameBox(C - h, y - SR_H / 2, 2 * h, SR_H, kFaint);
     text(C24, names[i], C - h + 18, y, kLabel, -1, 1.0f);
     text(C24, vals[i], C + h - 18, y, cols[i], 1, 1.0f);
   }
-  if (d.setInfo && *d.setInfo) text(C16, d.setInfo, C, C + 124, kGrey, 0, 1.0f);
-  label(C16, "SWIPE DOWN TO CLOSE", C, C + 156, kDim);
+  if (d.setInfo && *d.setInfo) text(C16, d.setInfo, C, C + 137, kGrey, 0, 1.0f);
+  label(C16, "SWIPE DOWN TO CLOSE", C, C + 163, kDim);
 }
 static void settingsCodes(const Data &d) {
   char s[64], c[8];

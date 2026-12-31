@@ -825,6 +825,8 @@ static void openCodes() {
   uint8_t st = obd::dtcState;
   if (!obd::dtcBusy(st) && (obd::dtcStale(st) || millis() - obd::dtcAt > 30000)) dtcRead();
 }
+static void homeSync();                        // home Wi-Fi, further down (with web_ui.h)
+static void homeShow(gr::Data &d, uint32_t now);
 // (type, x, y rather than a TouchEv: the Arduino build puts its prototype above that struct)
 static void settingsTouch(uint8_t type, int x, int y) {
   struct { uint8_t type; int x, y; } ev = {type, x, y};
@@ -839,7 +841,9 @@ static void settingsTouch(uint8_t type, int x, int y) {
       Serial.printf("[settings] OBD %s\n", obd::released ? "released" : "reconnecting");
     } else if (r == 1) {
       openCodes();
-    } else if (r == 2) {
+    } else if (r == 2) {                                   // home Wi-Fi: send the logs and look for an update now
+      homeSync();
+    } else if (r == 3) {
       S.autoWarm = !S.autoWarm; settingsSave(prefs);
       Serial.printf("[settings] Warm-up page on a cold start: %s\n", S.autoWarm ? "on" : "off");
     }
@@ -1322,6 +1326,7 @@ static void renderFrame(uint32_t now) {
   }
   d.onBoost = hasADS && !gDemo && gPsiFilt > 2;
   d.pull = &gWatch.last;
+  homeShow(d, now);
   if (alertOn >= 0) {
     const watch::Alarm &a = gWatch.a[alertOn];
     d.alertText = a.text; d.alertRed = a.sev >= 2;
@@ -1510,8 +1515,9 @@ static void renderFrame(uint32_t now) {
     if (d.runMsg) mix(d.runMsg, strlen(d.runMsg));
   }
   if (d.toastA > 0) mix(d.toast, strlen(d.toast));
+  if (gr::homeShown(d)) { mix(d.homeMain, strlen(d.homeMain)); mix(&d.homeFrac, sizeof(float)); mix(&d.homeTone, 1); }
   if (page == gr::P_SETTINGS) {                      // Settings: its view, the OBD row, the codes
-    int sv[] = {d.setView, d.setObdTone, (int)strlen(d.setObd), d.setWarm, d.setDtcN, d.setDtcState, (int)obd::dtcSeq};
+    int sv[] = {d.setView, d.setObdTone, (int)strlen(d.setObd), d.setWarm, d.setHomeTone, (int)strlen(d.setHome), d.setDtcN, d.setDtcState, (int)obd::dtcSeq};
     mix(sv, sizeof(sv));
   }
   if (live && page == gr::P_WARM) {                  // the Warm-up page's clock, miles and estimate
@@ -1701,6 +1707,23 @@ static void buildFaces() {
 }
 
 #include "web_ui.h"       // Wi-Fi + web UI (reads the globals above)
+
+// ---------------------------------------------------------------- home Wi-Fi on the pod's screen (home_link.h)
+static void homeShow(gr::Data &d, uint32_t now) {       // what it's doing, and when the car can be turned off
+  static home::Screen hs;
+  if (now >= readyAt && !web::updating && home::screen(hs, now)) {
+    d.homeMain = hs.main; d.homeSub = hs.sub; d.homeTone = hs.tone;
+    d.homeFrac = hs.frac < 0 ? -1 : roundf(hs.frac * 90) / 90;                    // the bar moves 2 px at a time
+  }
+  if (!home::isSetUp) { d.setHome = "SET UP"; d.setHomeTone = 0; }                 // the Settings row
+  else if (home::phaseBusy()) { d.setHome = "WORKING"; d.setHomeTone = 0; }
+  else { d.setHome = "SYNC NOW"; d.setHomeTone = 1; }
+}
+static void homeSync() {                                // the Settings row tapped
+  if (!home::isSetUp) toast("SET IT UP ON THE PHONE", 2500);
+  else if (home::driving) toast("STOP THE CAR TO SYNC", 2500);
+  else { home::tryNow(); Serial.println(F("[settings] home Wi-Fi: sync now")); }
+}
 
 // Boot splash: S badge fades in, stays while the faces are drawn, then fades out.
 static uint32_t splashAt = 0;
@@ -2097,6 +2120,7 @@ void loop() {
       if (alertFrom >= 0 && autoPaged) setPage(alertFrom, false);
       alertFrom = -1; alertOn = -1;
     }
+    else if (ev.type == 1 && ev.y < 90 && (home::ph == home::PH_DONE || home::ph == home::PH_FAIL)) home::dismiss();   // a tap on "OK TO TURN OFF"
     else if (ev.type == 1) {                        // a quick tap only swaps the System items (nothing to lose)
       if (page == gr::P_SYSTEM && gr::systemTap(sysOrder, ev.x, ev.y, sysAlertNow)) {
         prefs.putBytes("sys", sysOrder, sizeof(sysOrder));     // tapped item is now the big one
@@ -2306,7 +2330,6 @@ void loop() {
     // the Wi-Fi didn't start: say so once (the web page is the only way to reach the settings)
     { static bool said = false;
       if (!said && web::failed && readyAt && now > readyAt + 2000) { said = true; toast("WI-FI DID NOT START", 8000); } }
-  if (home::toastReq) { toast(home::toastText, 4000); home::toastReq = false; }
   if (updatedTo[0] && readyAt && now > readyAt + 1500) { toast(updatedTo, 4000); updatedTo[0] = 0; }
     // once per key-on, after the sweep and while standing still: what's due, as a toast
     static bool told = false;

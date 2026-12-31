@@ -6,7 +6,7 @@ A round digital boost gauge for the driver's vent of my 2016 Audi S5 3.0T (super
 
 | | |
 |---|---|
-| **Firmware** | Version 1.4.0 (2026-12-30). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
+| **Firmware** | Version 1.4.1 (2026-12-31). `FW_VERSION` in `config.h`; shown on the boot screen, in the serial log and on the web page's Firmware card. What changed: *Version history* at the end. |
 | **Status** | In the car and driving since October 2026: sender, OBD, warnings, pull summaries, health trends, logging and the G-meter all running. |
 | **Display / MCU** | Waveshare ESP32-S3-Touch-AMOLED-1.43 (466×466 round AMOLED, ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
 | **Boost sensor** | Existing AWE sender: 12 V supply, 0–5 V output. MPX4250AP kept as a fallback in the firmware. |
@@ -522,6 +522,7 @@ The pod loses power with the ignition, so it never sees a drive finish. Instead,
   - **CLEAR CODES** opens a pop-up: *Clear all codes?* (engine and gearbox; it also resets the readiness monitors) with CANCEL and CLEAR. CLEAR sends Mode 04 to every OBD module (7DF) with the car stopped (checked on the pod, and the OBD task asks the speed again right before sending; no answer to that = not sent). The adapter gets a fixed 1 s per answer for it (`ATAT0`, `ATSTFF`) instead of the short polling timeout (0.2 s at most), and "7F 04 78" counts as "wait", not as a refusal. The engine may be running: this car's ECUs accept Mode 04 with it running.
   - Then the result screen: CLEARING, CHECKING (the codes are read again 1.5 s after the car accepts the clear, 3 s if it hadn't answered), then whether it worked, decided by that read: **CODES CLEARED** (green tick; the check found no codes, or only permanent ones, which Mode 04 can't clear: they go when the car's own test passes), **CODES CAME BACK** (amber; stored or pending codes set again straight away, so the fault is still there; lists them), **NOT ALL CLEARED** (amber; one module refused; lists what's left), **NOT CLEARED** (red cross; the car refused, 7F 04 22, or the codes are still there), **CLEARED, NOT CHECKED** (amber; the clear was accepted but the check read got no answer), or **NO ANSWER** (amber; neither was answered: not known either way). Tap OK to go back to the codes.
   - Clearing also resets the readiness monitors, so an emissions inspection has to wait for them to run again. A request the car never answers gives up after 40 s.
+- **Home Wi-Fi** (from 1.4.1): `SYNC NOW` sends the logs and looks for new firmware straight away (car stopped or crawling), `WORKING` while it does, `SET UP` until it's filled in on the phone page. See *Home Wi-Fi*.
 - **Warm up page**: the Warm-up page on a cold start, on or off (the same setting as the web page's).
 - The footer has the Wi-Fi network name and the firmware version.
 
@@ -579,11 +580,13 @@ From 1.4.0. Parked at home, the pod joins the house Wi-Fi next to its own, copie
 
 **In the folder:** `logs/` (made by the pod) and `firmware/` (optional). Firmware is any `S5GaugePod_vX.Y.Z.bin` in `firmware/` or `firmware/release/` with a higher version than the one running.
 
-**What it does, in order:** the newest log, a look for firmware, every other log not sent yet, and then the log being recorded topped up every 5 s until the key is off, because the pod loses power with it. What's left of a drive goes at the next start at home. `LOGS SENT` shows once it has caught up. Any other time it lets go of the network when there's nothing left to do.
+**What it does, in order:** the newest log, a look for firmware, every other log not sent yet, and then the log being recorded topped up every 5 s until the key is off, because the pod loses power with it. What's left of a drive goes at the next start at home. Any other time it lets go of the network when there's nothing left to do.
 
+- **On the pod's screen** (from 1.4.1): a pill at the top of every page, where the warning banner goes (a warning takes its place). `KEEP THE KEY ON` over `JOINING HOME WI-FI`, `SENDING LOGS 2 OF 5` or `GETTING UPDATE 1.4.2`, with a progress bar, and then a green `OK TO TURN OFF` over `LOGS SENT` or `UPDATE 1.4.2 READY`. After a drive that stays until you drive off or tap it; after a start at home it goes after 10 s. If something fails it says what in amber for 15 s, once; later tries by itself keep quiet unless they work. Turning the key off early loses nothing: the rest goes next time.
+- **Without waiting:** Settings on the pod (swipe up) → *Home Wi-Fi*: `SYNC NOW`, or *Try it now* on the phone page. Both also look for firmware again.
 - **When it looks:** at 25 km/h or less, soon after slowing down and then every 30 s; one quick look on the router's last channel, all channels now and then. It lets go over 40 km/h. Not while the pod's own page is in use (joining moves the pod's network to the router's channel, which drops the phone for a moment), nor during an update, a scan or the damper test, nor with under 34 KB of internal RAM free.
 - **Sending** starts where the copy on the share ends, after checking its last 512 bytes against the pod's, so an interrupted log carries on. A different drive with the same number (the pod's storage was formatted) gets its own name, `log_0007_2.csv`. Nothing on the share is ever deleted. Logs already sent are remembered (`/ffat/sent.bin`), so they can be moved elsewhere; another folder in the settings sends everything again.
-- **Firmware** is fetched only while parked, into the other app slot, and checked against its own checksum. The pod says `1.4.1 READY: NEXT START` and changes over at the next key-on. One that doesn't take (it fails its trial, or its file name gives a version it isn't) is tried twice at most, then skipped. Nothing is fetched while the running build is itself on trial.
+- **Firmware** is fetched only while parked, into the other app slot, and checked against its own checksum. It takes over at the next key-on. One that doesn't take (it fails its trial, or its file name gives a version it isn't) is tried twice at most, then skipped. Nothing is fetched while the running build is itself on trial.
 - **The pod's page isn't offered on the home network:** the server listens on 192.168.4.1 only. A home network that uses 192.168.4.x itself can't be joined.
 - **Tasks:** the network side runs in its own task with its stack in PSRAM (internal RAM is short with Wi-Fi and Bluetooth up). Such a task must never use the flash, so the log task reads the logs for it and the web task writes the firmware.
 - **Bluetooth:** the Wi-Fi library stops the chip if a network is joined with modem sleep off while Bluetooth is on, so sleep is switched on first.
@@ -736,6 +739,11 @@ The G-force, Perf and Gears pages and the gear chip run on real data; demo mode 
 **Memory (done):** with 12 pages, day backgrounds go into a pool of 8 and night ones into a pool of 4, each keeping the most recently used; the charcoal dial they all share is computed once and kept. Backgrounds are filled in while the screen is idle, and one that was pushed out is redrawn from the shared dial when its page comes up. 12 backgrounds plus the dial: about 5.6 MB of PSRAM.
 
 ## Version history
+
+### 1.4.1 (2026-12-31)
+
+- The pod's screen shows what home Wi-Fi is doing, with progress, and when it's OK to turn the car off.
+- **SYNC NOW** on the pod's Settings page.
 
 ### 1.4.0 (2026-12-30)
 

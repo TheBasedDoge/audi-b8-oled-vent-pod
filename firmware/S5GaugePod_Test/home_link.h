@@ -29,8 +29,6 @@ namespace home {
 enum St : uint8_t { H_OFF, H_WAIT, H_LOOK, H_JOIN, H_ON, H_LEAVE };
 static volatile uint8_t st = H_OFF;
 static volatile bool askNow = false, changed = false;        // from the page: "Try it now", new settings
-static volatile bool toastReq = false;                       // for the loop to show
-static char toastText[40] = "";
 static uint32_t runVer = 0;                                  // this firmware, 1.4.0 = 10400
 static volatile uint32_t badVer = 0;                         // a version that was tried and didn't take
 
@@ -49,7 +47,21 @@ static void sayFw(const char *m) {
   portENTER_CRITICAL(&mux); snprintf(fwMsg, sizeof(fwMsg), "%.79s", m); portEXIT_CRITICAL(&mux);
   Serial.printf("[home] firmware: %s\n", m);
 }
-static void podToast(const char *m) { if (toastReq) return; strlcpy(toastText, m, sizeof(toastText)); toastReq = true; }
+
+// What the pod's own screen says (screen() below): one pill from joining until it's safe to turn the car off.
+enum Ph : uint8_t { PH_NONE, PH_LOOK, PH_JOIN, PH_LOGS, PH_FWWAIT, PH_FW, PH_CHECK, PH_DONE, PH_FAIL };
+static volatile uint8_t  ph = PH_NONE;
+static volatile uint32_t phAt = 0;
+static volatile int      logI = 0, logN = 0;                 // sending log I of N
+static volatile uint32_t allPast = 0, allSize = 0;           // bytes: the logs before this one, all of them
+static const char *volatile failText = "";
+static char phVer[12] = "";                                  // the version being fetched
+static volatile bool arrived = false;                        // driven here, not started here: "OK TO TURN OFF" stays up
+static volatile bool driving = false;                        // over 25 km/h: nothing to say
+static volatile bool isSetUp = false;                        // switched on and filled in
+static volatile bool failShown = false;                      // said once it didn't work: later tries keep quiet
+static void phase(uint8_t p) { if (ph != p) { phAt = millis(); ph = p; } }
+static bool phaseBusy() { return ph >= PH_LOOK && ph <= PH_CHECK; }
 
 // ---------------------------------------------------------------- the worker (PSRAM stack: no flash, no Preferences)
 static const int BUF = 32768, STACK = 20480;
@@ -61,6 +73,10 @@ static volatile bool wantFw = false;
 static share::Client link;
 static bool stopping() { return stopReq; }
 static bool fwStopping() { return stopReq || !parkedNow; }
+static void phaseFail(const char *m) {
+  if (working && stopReq) return;                            // driving off, not a fault
+  failText = m; phase(failShown ? PH_NONE : PH_FAIL); failShown = true;
+}
 
 // a piece of firmware for step() to write: handed over through fwCmd
 enum { FW_NONE, FW_WRITE, FW_END, FW_ABORT };
@@ -90,18 +106,21 @@ static bool checkFirmware() {
     return true;
   }
   char m[200];
-  if (fwStopping()) { snprintf(m, sizeof(m), "%s is there: fetched once parked", f.ver); sayFw(m); return true; }
+  if (fwStopping()) {
+    snprintf(m, sizeof(m), "%s is there: fetched once parked", f.ver); sayFw(m);
+    snprintf(phVer, sizeof(phVer), "%.11s", f.ver); if (!stopReq) phase(PH_FWWAIT);
+    return true;
+  }
   snprintf(m, sizeof(m), "Fetching %s", f.ver); sayFw(m);
-  snprintf(m, sizeof(m), "FETCHING %s", f.ver); podToast(m);  // the screen may hitch while it's written
   fwVer = f.v; fwPct = 0;
+  snprintf(phVer, sizeof(phVer), "%.11s", f.ver); phase(PH_FW);
   bool ok = share::pullFile(link, f.path, f.size, buf, BUF, fwSink, nullptr, fwStopping);
-  if (ok) ok = fwAsk(FW_END); else if (fwOpen) fwAsk(FW_ABORT);
+  if (ok) { phase(PH_CHECK); ok = fwAsk(FW_END); } else if (fwOpen) fwAsk(FW_ABORT);
   fwPct = -1;
   if (ok) {
     fwDone = true; readyVer = f.v;
     snprintf(m, sizeof(m), "%s is ready: it starts at the next key-on", f.ver); sayFw(m);
-    snprintf(m, sizeof(m), "%s READY: NEXT START", f.ver); podToast(m);
-  } else if (stopReq || !parkedNow) sayFw("Interrupted: it starts over next time");
+  } else if (stopReq || !parkedNow) { sayFw("Interrupted: it starts over next time"); if (!stopReq) phase(PH_FWWAIT); }
   else { snprintf(m, sizeof(m), "Couldn't fetch %s%s%s", f.ver, link.err[0] ? ": " : "", link.err); sayFw(m); fwDone = !link.lost; }
   return !link.lost;
 }
@@ -109,42 +128,53 @@ static bool checkFirmware() {
 static void run() {
   lastFailed = true;
   say("Joined. Opening the share");
-  if (!link.connect(*cfg)) { say(link.err, true); return; }
+  if (!link.connect(*cfg)) { say(link.err, true); phaseFail("SHARE NOT REACHED"); return; }
   static char dir[120]; snprintf(dir, sizeof(dir), "%s%slogs", cfg->dir, cfg->dir[0] ? "/" : "");
-  if (!link.makeDirs(dir)) { say(link.err[0] ? link.err : "Couldn't make the logs folder there", true); return; }
+  if (!link.makeDirs(dir)) { say(link.err[0] ? link.err : "Couldn't make the logs folder there", true); phaseFail("CAN'T WRITE TO SHARE"); return; }
   lastFailed = false;
-  bool caughtUp = false; uint32_t quietSince = 0; const uint32_t sent0 = sent;
+  bool caughtUp = false; uint32_t quietSince = 0;
   while (!stopReq) {
     int n = logx::fsOk ? logx::ask(logx::J_LIST) : 0;
-    if (n < 0) { say("The pod's storage isn't answering", true); lastFailed = true; return; }
-    int todo = 0; bool rec = false;
-    for (int i = 0; i < n; i++) { rec |= logx::ents[i].rec; if (!logx::ents[i].rec && !logx::wasSent(logx::ents[i].k, logx::ents[i].size)) todo++; }
+    if (n < 0) { say("The pod's storage isn't answering", true); lastFailed = true; phaseFail("LOGS NOT SENT"); return; }
+    int todo = 0, i1 = 0; bool rec = false; uint32_t bytes = 0;
+    for (int i = 0; i < n; i++) {
+      const logx::Ent &e = logx::ents[i];
+      rec |= e.rec;
+      if (!e.rec && logx::wasSent(e.k, e.size)) continue;
+      bytes += e.size; if (!e.rec) todo++;
+    }
     waiting = todo;
+    allPast = 0; allSize = bytes; logN = todo + (rec ? 1 : 0);
     bool bad = false, first = true;
     for (int i = 0; i < n && !stopReq; i++) {
       const logx::Ent e = logx::ents[i];
       if (e.rec ? !e.size : logx::wasSent(e.k, e.size)) continue;
       Src s = {e.k, e.sd};
       char name[24]; snprintf(name, sizeof(name), "log_%04lu.csv", (unsigned long)e.k);
-      nowDone = 0; nowSize = e.size;
+      nowDone = 0; nowSize = e.size; logI = ++i1;
+      if (!caughtUp) phase(PH_LOGS);
       portENTER_CRITICAL(&mux); strcpy(nowName, name); portEXIT_CRITICAL(&mux);
       if (!e.rec) { char m[60]; snprintf(m, sizeof(m), "Sending %s", name); say(m); }
       share::Res r = share::pushFile(link, dir, name, e.size, readLog, &s, buf, BUF, stopping, &sent);
       portENTER_CRITICAL(&mux); nowName[0] = 0; portEXIT_CRITICAL(&mux);
-      if (link.lost) { say(link.err, true); lastFailed = true; return; }
+      if (link.lost) { say(link.err, true); lastFailed = true; phaseFail("LOST THE SHARE"); return; }
+      allPast = allPast + e.size; nowDone = 0;
       if (r == share::FAILED) { say(link.err, true); bad = true; }        // that one log: the others may still go
       if (r == share::SENT && !e.rec) sentLogs = sentLogs + 1;
       if (!e.rec && (r == share::SENT || r == share::SAME)) { logx::ask(logx::J_SENT, e.k, e.sd, 0, nullptr, (int)e.size); waiting = --todo; }
-      if (first && wantFw && !fwDone) { if (!checkFirmware()) { say("Lost the share", true); lastFailed = true; return; } }
+      if (first && wantFw && !fwDone) { if (!checkFirmware()) { say("Lost the share", true); lastFailed = true; phaseFail("LOST THE SHARE"); return; } }
       first = false;
     }
     if (stopReq) break;
-    if (wantFw && !fwDone && !checkFirmware()) { say("Lost the share", true); lastFailed = true; return; }
+    if (wantFw && !fwDone && !checkFirmware()) { say("Lost the share", true); lastFailed = true; phaseFail("LOST THE SHARE"); return; }
+    if (stopReq) break;
     if (!bad) {
       okAt = millis() | 1;
       say(rec ? "Every log is there. This drive's is kept up to date until the key is off" : "Every log is there");
-      if (!caughtUp) { caughtUp = true; if (sent - sent0 > 20000) podToast("LOGS SENT"); }
-    }
+      caughtUp = true;
+      // nothing left that needs the key on (an update that waits for the car to be parked still does)
+      if (phaseBusy() && !(ph == PH_FWWAIT && !fwDone)) { phase(PH_DONE); failShown = false; }
+    } else if (phaseBusy()) phaseFail("SOME LOGS NOT SENT");
     if (rec) quietSince = 0;
     else if (!quietSince) quietSince = millis() | 1;
     else if (millis() - quietSince > 20000) { workLeft = bad; break; }    // nothing recording, nothing left: let go of the network
@@ -232,6 +262,43 @@ static void takeSettings() {
 }
 static bool filledIn() { static share::Cfg t; return S.homeSsid[0] && share::parsePath(S.sharePath, t); }
 
+// For the pod's screen: false = nothing to say. frac < 0 = no progress bar; tone 0 working, 1 done, 2 failed.
+struct Screen { char main[32]; const char *sub; float frac; uint8_t tone; };
+static bool screen(Screen &s, uint32_t now) {
+  const uint8_t p = ph; const int32_t age = (int32_t)(now - phAt);
+  if (driving) return false;
+  s.sub = "KEEP THE KEY ON"; s.frac = -1; s.tone = 0;
+  switch (p) {
+    case PH_LOOK: snprintf(s.main, sizeof(s.main), "LOOKING FOR WI-FI"); return true;
+    case PH_JOIN: snprintf(s.main, sizeof(s.main), "JOINING HOME WI-FI"); return true;
+    case PH_LOGS: {
+      if (logN > 1) snprintf(s.main, sizeof(s.main), "SENDING LOGS %d OF %d", (int)logI, (int)logN);
+      else snprintf(s.main, sizeof(s.main), "SENDING LOG");
+      float f = allSize ? (float)(allPast + nowDone) / allSize : 0;
+      s.frac = f > 1 ? 1 : f;
+      return true;
+    }
+    case PH_FWWAIT: snprintf(s.main, sizeof(s.main), "UPDATE %s FOUND", phVer); s.sub = "PARK TO GET IT"; return true;
+    case PH_FW:     snprintf(s.main, sizeof(s.main), "GETTING UPDATE %s", phVer); s.frac = fwPct < 0 ? 0 : fwPct / 100.0f; return true;
+    case PH_CHECK:  snprintf(s.main, sizeof(s.main), "CHECKING UPDATE %s", phVer); return true;
+    case PH_DONE:                                            // until you drive off if you've just arrived, else 10 s
+      if (!arrived && age > 10000) return false;
+      if (uint32_t v = readyVer) snprintf(s.main, sizeof(s.main), "UPDATE %u.%u.%u READY", (unsigned)(v / 10000), (unsigned)(v / 100 % 100), (unsigned)(v % 100)); else snprintf(s.main, sizeof(s.main), "LOGS SENT");
+      s.sub = "OK TO TURN OFF"; s.tone = 1; return true;
+    case PH_FAIL:
+      if (age > 15000) return false;
+      snprintf(s.main, sizeof(s.main), "%s", failText); s.sub = "SEE THE PHONE PAGE"; s.tone = 2; return true;
+  }
+  return false;
+}
+// "Sync now" on the pod's Settings page, "Try it now" on the phone page: look for the network straight away, send
+// what isn't there and look for firmware again. Nothing if it's at it already. (Both check it's set up first.)
+static void tryNow() {
+  if (phaseBusy()) return;
+  phase(PH_LOOK); askNow = true; changed = true;
+}
+static void dismiss() { if (ph == PH_DONE || ph == PH_FAIL) phase(PH_NONE); }   // tapped away
+
 // in: the car and the pod right now (web_ui.h fills it in). Every 50 ms.
 static void step(guard::Home h) {
   static uint32_t since = 0, lookAt = 0, nextLook = 0, slowAt = 0;
@@ -239,9 +306,16 @@ static void step(guard::Home h) {
   const uint32_t now = millis();
   if (chan < 0) { chan = prefs.getUChar("hchan", 0); if (chan > 13) chan = 0; }   // the router's channel last time
   parkedNow = guard::parked(h.speedFresh, h.kmh, h.obd) == guard::PARKED_OK;
+  if (h.speedFresh && h.kmh > guard::HOME_GONE_KMH) { arrived = true; failShown = false; }
+  if ((ph == PH_DONE || ph == PH_FAIL) && h.speedFresh && h.kmh > guard::HOME_SLOW_KMH) phase(PH_NONE);   // off again
+  driving = h.speedFresh && h.kmh > guard::HOME_SLOW_KMH;
+  if (askNow) failShown = false;
+  if (ph == PH_LOOK && !changed && st <= H_WAIT && (int32_t)(now - phAt) > 40000) {   // asked, but something's in the way (a scan, memory, no speed reading)
+    askNow = false; say("Couldn't look for the network just now", true); phaseFail("CAN'T SYNC JUST NOW");
+  }
   if (logx::open) recSeen = true;
   if (recSeen && !logx::open && st == H_WAIT) { recSeen = false; workLeft = true; }     // a drive just ended
-  h.ready = S.homeOn && filledIn();
+  isSetUp = h.ready = S.homeOn && filledIn();
   h.work = workLeft || logx::open || (S.autoUpd && !fwDone);
   h.asked = askNow;
   if (changed) {                                             // new settings: start again with them
@@ -278,7 +352,7 @@ static void step(guard::Home h) {
       int best = -1;
       for (int i = 0; i < n; i++) if (WiFi.SSID(i) == S.homeSsid && (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best))) best = i;
       if (best < 0 || WiFi.RSSI(best) < -85) {
-        if (askNow) say(best < 0 ? "Didn't find that network (it has to be 2.4 GHz)" : "The network is too weak here", true);
+        if (askNow) say(best < 0 ? "Didn't find that network (it has to be 2.4 GHz)" : "The network is too weak here", true), phaseFail(best < 0 ? "WI-FI NOT FOUND" : "WI-FI TOO WEAK");
         else if (st != H_OFF && !msgBad) say("Not at home");
         askNow = false; WiFi.scanDelete(); st = H_WAIT;
         nextLook = now + (looks < 3 ? 12000 : 30000);
@@ -290,22 +364,23 @@ static void step(guard::Home h) {
       if (guard::homeLeave(h)) { st = H_WAIT; nextLook = now + 15000; break; }
       say("Joining");
       WiFi.begin(S.homeSsid, S.homePass[0] ? S.homePass : nullptr, chan, bss);
+      if (ph != PH_DONE && !failShown) phase(PH_JOIN);
       since = now; st = H_JOIN;
       break;
     }
     case H_JOIN:
       if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
         if (WiFi.localIP()[0] == 192 && WiFi.localIP()[1] == 168 && WiFi.localIP()[2] == 4) {
-          say("Your home network uses 192.168.4.x, the same as the pod's own: it can't be on both", true);
+          say("Your home network uses 192.168.4.x, the same as the pod's own: it can't be on both", true); phaseFail("HOME WI-FI FAILED");
           askNow = false; workLeft = false; fwDone = true; since = now; st = H_LEAVE; break;
         }
         askNow = false;
         takeSettings(); wantFw = S.autoUpd;
         Serial.printf("[home] on \"%s\", %s, %d dBm, internal RAM %u KB free\n", S.homeSsid, WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (unsigned)h.freeKB);
-        if (!startWorker()) { working = false; say("Not enough memory", true); since = now; st = H_LEAVE; break; }
+        if (!startWorker()) { working = false; say("Not enough memory", true); phaseFail("LOGS NOT SENT"); since = now; st = H_LEAVE; break; }
         since = now; st = H_ON;
       } else if (now - since > 15000 || guard::homeLeave(h)) {
-        if (!guard::homeLeave(h)) { joinFailed = true; say("Couldn't join: check the network's password", true); }
+        if (!guard::homeLeave(h)) { joinFailed = true; say("Couldn't join: check the network's password", true); phaseFail("HOME WI-FI FAILED"); }
         askNow = false; since = now; st = H_LEAVE;
       }
       break;
@@ -316,6 +391,7 @@ static void step(guard::Home h) {
       break;
     case H_LEAVE:                                            // wait for the worker (up to about 20 s if the server went silent), then drop the network
       stopReq = true;
+      if (phaseBusy() && ph != PH_LOOK) phase(PH_NONE);
       if (working) break;
       WiFi.disconnect(false);
       st = h.ready ? H_WAIT : H_OFF;
